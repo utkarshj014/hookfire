@@ -1,110 +1,161 @@
-# Hookfire 🔥
+# Hookfire
 
-Hookfire is a decoupled, event-driven webhook delivery engine designed for low-latency ingestion and reliable, asynchronous background delivery.
+Hookfire is a decoupled, event-driven webhook delivery engine designed for low-latency event ingestion and reliable asynchronous background delivery.
 
-🔗 **Live Demo**: [https://tinyurl.com/hookfire](https://tinyurl.com/hookfire)
+Live Demo: [https://tinyurl.com/hookfire](https://tinyurl.com/hookfire)
 
-## 📖 About Hookfire
+## Overview
 
-Traditional web systems often handle webhook dispatches inline, which bottlenecks client response times and couples third-party reliability directly to your main database transactions. Hookfire solves this by decoupling event ingestion from delivery. When an event is ingested via a simple POST request, it is parsed, saved, and instantly queued. Workers resolve subscriptions in parallel and execute dispatches using BullMQ''s robust retrying capabilities.
+Handling webhook dispatches inline inside HTTP request handlers slows down client responses and ties system availability to third-party receivers. Hookfire separates ingestion from delivery:
 
-## 🚀 Key Features
+1. Incoming events are validated, persisted to PostgreSQL, and queued in Redis.
+2. A fan-out worker resolves active endpoint subscriptions and creates isolated delivery records.
+3. A delivery worker dispatches signed HTTP requests in parallel with automatic retries and dead-letter queue recovery.
 
-- **Two-Stage Fan-Out**: Isolates API ingestion from subscriber resolution, preventing endpoint bottlenecks.
-- **Reliability & DLQ**: At-least-once delivery with exponential backoff and manual retries from the dashboard.
-- **Cryptographic Security**: AES-256-GCM encryption-at-rest for secrets and HMAC-SHA256 request signatures.
-- **Rate Limiting**: Multi-tiered Redis sliding-window rate limiters with fail-open safety.
-- **Dockerized Stack**: Complete production-ready multi-container configuration (Nginx, API, Workers, PG, Redis).
+## Key Capabilities
 
-## 📂 Documentation Quick Links
+- **Two-Stage Fan-Out**: Decouples API ingestion from subscription resolution and per-endpoint delivery execution.
+- **Retry and Dead-Letter Queue**: At-least-once delivery with exponential backoff, per-attempt tracking, and manual DLQ retries from the dashboard or API.
+- **Cryptographic Security**: AES-256-GCM encryption at rest for signing secrets, HMAC-SHA256 timestamped signatures, replay window validation, and a 24-hour dual-signature secret rotation grace period.
+- **Idempotency**: Database-backed delivery deduplication on the built-in test receiver using `X-Hookfire-Delivery-Id`.
+- **Rate Limiting**: Four-tier Redis sliding-window rate limiters with fail-open fallback.
+- **Interactive Dashboard and Demo Mode**: React dashboard for live metrics, queue observability, delivery inspection, endpoint management, and a built-in demo runner.
+- **Containerized Stack**: Separate development and production Docker Compose setups with Nginx reverse proxying in production.
 
-- **[System Design Blueprint (ARCHITECTURE.md)](ARCHITECTURE.md)**: Deep dive into the data model, security protocols, and state transitions.
-- **[Deployment Guide (DEPLOYMENT.md)](DEPLOYMENT.md)**: Standard operating procedures for deploying on AWS EC2 with Docker Compose and Nginx.
-- **[Project Checklist (PROJECT_CHECKLIST.md)](PROJECT_CHECKLIST.md)**: Comprehensive verification checklist of all backend and frontend capabilities.
+## Documentation
 
-## 🛠️ Quick Start (Development)
+- [ARCHITECTURE.md](ARCHITECTURE.md): System design, data model, queue mechanics, security protocols, API reference, and architectural trade-offs.
+- [DEPLOYMENT.md](DEPLOYMENT.md): Production deployment guide using Docker Compose, Nginx, PostgreSQL migrations, and AWS EC2.
+- [PROJECT_CHECKLIST.md](PROJECT_CHECKLIST.md): Verification checklist of implemented features and backend concepts.
+
+## Quick Start (Development)
 
 ### Prerequisites
 
-- Node.js v20+ (for bare-metal execution)
-- Docker and Docker Compose (recommended)
+- Docker and Docker Compose (recommended for unified stack)
+- Node.js 20+, PostgreSQL 16, and Redis 8 (only needed for bare-metal execution)
 
-### 1. Setup Environment
+### Option 1: Docker Compose (Recommended)
 
-Clone the repository and copy the environment template:
+1. Copy the root environment template:
 
-```bash
-cp .env.example .env
-```
+   ```bash
+   cp .env.example .env
+   ```
 
-### 2. Start Services
+2. Build and start all services (`postgres`, `redis`, `api`, `fanout-worker`, `webhook-worker`, `dashboard`):
 
-Build and start the multi-container development environment in detached mode:
+   ```bash
+   docker compose -f docker-compose.dev.yml up -d --build
+   ```
 
-```bash
-docker compose -f docker-compose.dev.yml up -d --build
-```
+3. Push the Prisma schema to PostgreSQL:
 
-### 3. Database Setup
+   ```bash
+   docker compose -f docker-compose.dev.yml exec api npx prisma db push
+   ```
 
-Execute the Prisma schema migration to initialize the PostgreSQL database:
+4. View logs or stop the stack when finished:
 
-```bash
-docker compose -f docker-compose.dev.yml exec api npx prisma db push
-```
+   ```bash
+   docker compose -f docker-compose.dev.yml logs -f
+   docker compose -f docker-compose.dev.yml down -v
+   ```
 
-### 4. Service Topology & Ports
+Once running, the React dashboard is available at `http://localhost:5173` and the Express API at `http://localhost:3000`.
 
-| Service         | Port (Dev)  | Port (Prod) | Access Scope            |
-| :-------------- | :---------- | :---------- | :---------------------- |
-| React Dashboard | `5173:5173` | `80:80`     | Publicly exposed        |
-| Express API     | `3000:3000` | internal    | Proxied through Nginx   |
-| PostgreSQL      | `5432:5432` | internal    | Docker internal network |
-| Redis Cache     | `6379:6379` | internal    | Docker internal network |
+### Option 2: Bare-Metal Multi-Process
 
-The React dashboard is available at [http://localhost:5173](http://localhost:5173) and the API at [http://localhost:3000](http://localhost:3000).
+1. Start Redis using the infrastructure Compose file (ensure PostgreSQL 16 is also running locally):
 
----
+   ```bash
+   docker compose -f docker-compose.infra.yml up -d
+   ```
 
-## 📺 Dashboard Showcase
+2. Configure service environment files:
 
-Here is a visual overview of the Hookfire React Dashboard, which provides live metrics, delivery logs, endpoint management, and automated demo simulations.
+   ```bash
+   cp api/.env.example api/.env
+   cp dashboard/.env.example dashboard/.env
+   ```
+
+   Update `DATABASE_URL` and `REDIS_HOST` in `api/.env` to match your local PostgreSQL and Redis instances.
+
+3. Install backend dependencies, push the schema, and generate the Prisma client:
+
+   ```bash
+   cd api
+   npm install
+   npx prisma db push
+   npx prisma generate
+   ```
+
+4. Start each process in a separate terminal:
+
+   ```bash
+   # Terminal 1: Express API server
+   cd api && npm run dev
+
+   # Terminal 2: Fan-out worker
+   cd api && npm run fanout-worker
+
+   # Terminal 3: Webhook delivery worker
+   cd api && npm run webhook-worker
+
+   # Terminal 4: React dashboard (Vite)
+   cd dashboard && npm install && npm run dev
+   ```
+
+## Service Ports
+
+| Service         | Development Port | Production Port   | Access Scope                     |
+| :-------------- | :--------------- | :---------------- | :------------------------------- |
+| React Dashboard | `5173:5173`      | `80:80`           | Publicly exposed (Nginx in prod) |
+| Express API     | `3000:3000`      | Internal (`3000`) | Proxied via Nginx in prod        |
+| Fan-Out Worker  | None             | Internal          | Background worker (no HTTP port) |
+| Webhook Worker  | None             | Internal          | Background worker (no HTTP port) |
+| PostgreSQL      | `5432:5432`      | Internal (`5432`) | Docker internal network          |
+| Redis           | `6379:6379`      | Internal (`6379`) | Docker internal network          |
+
+## Dashboard Showcase
+
+The React dashboard provides live delivery metrics, BullMQ queue counts, per-attempt error logs, endpoint registration and secret rotation, and a test event dispatcher.
 
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="Images/Image-1.png" alt="Metrics & Analytics" />
+      <img src="Images/Image-1.png" alt="Metrics and Queue Observability" />
       <br />
-      <sub><b>Figure 1:</b> High-level metrics tracking overall webhook dispatch success rate and queue status.</sub>
+      <sub><b>Figure 1:</b> Delivery metrics and live BullMQ queue counters.</sub>
     </td>
     <td width="50%" align="center">
       <img src="Images/Image-2.png" alt="Webhook Deliveries Log" />
       <br />
-      <sub><b>Figure 2:</b> Comprehensive delivery logs tracking attempt counts, HTTP response statuses, and errors.</sub>
+      <sub><b>Figure 2:</b> Paginated delivery log with status filtering and attempt counts.</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="Images/Image-3.png" alt="Failed Delivery Logs" />
+      <img src="Images/Image-3.png" alt="Failed Delivery Details" />
       <br />
-      <sub><b>Figure 3:</b> Detailed view of a specific Failed delivery and its attempt logs.</sub>
+      <sub><b>Figure 3:</b> Failed delivery detail modal with attempt history and DLQ retry action.</sub>
     </td>
     <td width="50%" align="center">
-      <img src="Images/Image-4.png" alt="Successful Delivery Logs" />
+      <img src="Images/Image-4.png" alt="Successful Delivery Details" />
       <br />
-      <sub><b>Figure 4:</b> Detailed view of a specific Successful delivery and its attempt logs.</sub>
+      <sub><b>Figure 4:</b> Successful delivery detail modal with payload inspection.</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
       <img src="Images/Image-5.png" alt="Endpoint Registry" />
       <br />
-      <sub><b>Figure 5:</b> Webhook endpoint registry showing endpoint statuses, URL configurations, and signing secrets.</sub>
+      <sub><b>Figure 5:</b> Endpoint registry for subscriptions, active toggles, and secret rotation.</sub>
     </td>
     <td width="50%" align="center">
-      <img src="Images/Image-6.png" alt="Dispatch Webhook Test" />
+      <img src="Images/Image-6.png" alt="Test Event Dispatcher" />
       <br />
-      <sub><b>Figure 6:</b> Dispatch test webhook event tab.</sub>
+      <sub><b>Figure 6:</b> Test event dispatcher for manual webhook publishing.</sub>
     </td>
   </tr>
 </table>

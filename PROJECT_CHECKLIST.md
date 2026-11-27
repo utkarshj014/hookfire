@@ -1,275 +1,85 @@
-## Hookfire — Final Comprehensive Project Checklist
+# Hookfire Project Checklist
 
-### Core Architecture
+Verification checklist of implemented capabilities and engineering concepts in the Hookfire codebase.
 
-- ✅ Production-inspired webhook delivery engine
-- ✅ Event-driven architecture
-- ✅ Asynchronous background processing
-- ✅ Decoupled API, workers, and dashboard
-- ✅ Two-stage fan-out architecture
-- ✅ End-to-end webhook delivery pipeline
+## Core Architecture
 
----
+- [x] Event-driven webhook delivery engine decoupling ingestion from delivery
+- [x] Two-stage queue architecture (`fanout-webhook` -> `webhook-delivery`)
+- [x] Separate Express API, fan-out worker, webhook delivery worker, and React dashboard processes
 
-### Express API
+## Express API and Validation
 
-- ✅ RESTful API design
-- ✅ Resource-based routing
-- ✅ Thin controllers
-- ✅ Service-layer architecture
-- ✅ Centralized error handling
-- ✅ Environment-based configuration
-- ✅ Health endpoint (`/health`)
+- [x] Resource-based REST routers (`events`, `deliveries`, `endpoints`, `metrics`, `dlq`, `demo`, `health`, `webhook-test`)
+- [x] Thin controllers delegating business logic to services
+- [x] Centralized error middleware (`error.middleware.ts`)
+- [x] Startup environment validation with Zod (`config/env.ts`)
+- [x] Request payload validation with Zod (`CreateEventSchema`, `CreateWebhookEndpointSchema`, `UpdateWebhookEndpointSchema`, `RotateSecretSchema`)
+- [x] Body size limits (`50kb` JSON globally, `256kb` raw JSON buffer on `/webhook-test`)
+- [x] Strict `ALLOWED_ORIGINS` array membership CORS validation
 
----
+## Database and Persistence (PostgreSQL + Prisma 7)
 
-### Validation
+- [x] PostgreSQL persistence using Prisma 7 and `@prisma/adapter-pg`
+- [x] Relational schema (`Event`, `Delivery`, `DeliveryAttempt`, `WebhookEndpoint`, `EndpointSubscription`, `ProcessedWebhook`)
+- [x] Cascade deletes on `DeliveryAttempt` and `EndpointSubscription`
+- [x] Database indexes (`Event(eventType, createdAt)`, `Delivery(status)`, `Delivery(eventId, endpointId)`, `DeliveryAttempt(deliveryId)`)
+- [x] Unique constraints (`WebhookEndpoint.url`, `EndpointSubscription(endpointId, eventType)`, `ProcessedWebhook.deliveryId`)
+- [x] Paginated delivery queries with status filtering
+- [x] Prisma transactions for synchronized `Delivery` + `DeliveryAttempt` state updates and endpoint creation/updates
+- [x] Versioned SQL migrations deployed via `prisma migrate deploy`
 
-- ✅ Zod request validation
-- ✅ Type-safe payload parsing
-- ✅ Request body size limits
+## Queues, Workers, and Delivery Reliability
 
----
+- [x] Redis-backed BullMQ queues (`fanout-webhook`, `webhook-delivery`)
+- [x] Job ID deduplication (`eventId` for fan-out, `deliveryId` for delivery)
+- [x] Job retention caps (`1,000` completed, `5,000` failed)
+- [x] Parallel per-endpoint fan-out isolation (`Promise.allSettled`) with internal enqueue retries (`retryWithBackoff`)
+- [x] Concurrent webhook delivery worker (`concurrency: 10`) with 10-second HTTP dispatch timeout
+- [x] Exponential backoff retries (`3` attempts; `1,000ms` base in standard mode, `4,000ms` base in demo mode)
+- [x] Permanent failure classification via `UnrecoverableError` and exhausted retry handling
+- [x] Dead-letter queue inspection (`GET /dlq`) and manual job retry (`POST /dlq/:jobId/retry`)
+- [x] Delivery-level idempotency in `/webhook-test` via `ProcessedWebhook` unique constraint (`P2002` handling)
 
-### Database (PostgreSQL + Prisma)
+## Security and Cryptography
 
-- ✅ PostgreSQL persistence
-- ✅ Prisma v7 ORM
-- ✅ Native PostgreSQL adapter (`@prisma/adapter-pg`)
-- ✅ Relational schema design
-- ✅ Proper foreign-key relationships
-- ✅ Query optimization
-- ✅ Database indexing
-- ✅ Unique constraints
-- ✅ Pagination support
-- ✅ Transaction usage where appropriate
-- ✅ Production migrations (`prisma migrate deploy`)
+- [x] AES-256-GCM encryption at rest for endpoint signing secrets (12-byte random IV + auth tag)
+- [x] HMAC-SHA256 payload signing (`timestamp.rawBody`)
+- [x] Outbound delivery headers (`X-Hookfire-Signature`, `X-Hookfire-Timestamp`, `X-Hookfire-Delivery-Id`)
+- [x] Replay attack protection enforcing a 300-second timestamp window in `/webhook-test`
+- [x] Constant-time signature verification with `crypto.timingSafeEqual`
+- [x] Secret rotation (`POST /endpoints/:id/rotate-secret`) with a 24-hour `v1` / `v0` dual-signature grace period
 
----
+## Dashboard and Demo System
 
-### Redis & BullMQ
+- [x] React + Vite dashboard with Deliveries, Endpoints, and Test Dispatcher tabs
+- [x] Delivery metrics cards and BullMQ queue observability counts
+- [x] Paginated delivery table with status filter, auto-refresh (2s in demo, 5s idle), and detail modal
+- [x] Endpoint management (create, edit URL/subscriptions, toggle active status, rotate secret, delete when unused)
+- [x] One-time raw secret display modal on endpoint creation and rotation
+- [x] Built-in demo runner (`POST /demo/start`, `GET /demo/status`, `POST /demo/visitor`) with state reset, countdown banner, and deterministic failure injection
 
-- ✅ Redis-backed queues
-- ✅ BullMQ integration
-- ✅ Dedicated queue configuration
-- ✅ Queue isolation
-- ✅ Redis connection abstraction
-- ✅ Queue retention policies
-- ✅ Ephemeral Redis configuration (production)
+## Observability and Rate Limiting
 
----
+- [x] Health check endpoint (`GET /health`) verifying PostgreSQL and Redis
+- [x] Structured logging with Pino and `pino-http`
+- [x] Redis sorted-set sliding-window rate limiter with four tiers (`ingestionLimiter`, `readLimiter`, `writeLimiter`, `strictOperationLimiter`) and fail-open behavior
 
-### Event Processing
+## Containerization and Deployment
 
-- ✅ Low-latency event ingestion
-- ✅ Event persistence
-- ✅ Background fan-out scheduling
-- ✅ Active endpoint resolution
-- ✅ Delivery record creation
-- ✅ Independent endpoint dispatch
-- ✅ Parallel fan-out execution
+- [x] Separate development (`docker-compose.dev.yml`), infrastructure (`docker-compose.infra.yml`), and production (`docker-compose.prod.yml`) Compose configs
+- [x] Multi-stage production Dockerfiles for `api` (shared with workers) and `dashboard` (`nginx:1.29-alpine`)
+- [x] Nginx SPA serving and reverse proxy with HTTP/1.1 keep-alive
+- [x] Internal-only PostgreSQL and Redis networking in production
+- [x] Ephemeral in-memory Redis configuration in production (`--save "" --appendonly no`)
+- [x] Container health checks, restart policies, and Docker `json-file` log rotation
 
----
+## Concepts Demonstrated
 
-### Workers
-
-- ✅ Fan-out worker
-- ✅ Webhook worker
-- ✅ Independent worker processes
-
----
-
-### Delivery Reliability
-
-- ✅ At-least-once delivery
-- ✅ Automatic retries
-- ✅ Exponential backoff
-- ✅ Permanent failure detection
-- ✅ Dead Letter Queue (DLQ)
-- ✅ Manual retry support
-- ✅ Delivery status tracking
-- ✅ Attempt tracking
-- ✅ Error recording
-
----
-
-### Idempotency
-
-- ✅ Delivery-level idempotency
-- ✅ Database-backed idempotency register
-- ✅ Race-safe duplicate prevention
-- ✅ Database uniqueness enforcement
-
----
-
-### Security
-
-- ✅ HMAC-SHA256 webhook signatures
-- ✅ Timestamped signatures
-- ✅ Replay attack protection
-- ✅ Timing-safe signature comparison
-- ✅ AES-256-GCM secret encryption at rest
-- ✅ Secret rotation support
-- ✅ Dual-signature validation window
-- ✅ Secure secret management
-
----
-
-### Webhook Infrastructure
-
-- ✅ Webhook endpoint registry
-- ✅ Active/inactive endpoint support
-- ✅ Endpoint lookup
-- ✅ Multi-endpoint fan-out
-- ✅ Delivery isolation
-- ✅ Signature verification endpoint
-
----
-
-### Dashboard
-
-- ✅ React dashboard
-- ✅ Axios API client
-- ✅ Metrics cards
-- ✅ Success rate visualization
-- ✅ Delivery history
-- ✅ Delivery details
-- ✅ Pagination
-- ✅ Auto-refresh
-- ✅ Responsive layout
-- ✅ Minimalistic UI
-
----
-
-### Demo System
-
-- ✅ Public demo mode
-- ✅ Automatic reset before demo
-- ✅ Shared demo environment
-- ✅ Demo state management
-- ✅ Demo countdown
-- ✅ Demo status banner
-- ✅ Live queue visualization
-- ✅ Deterministic failures
-- ✅ Simulated latency
-- ✅ Manual retry demonstration
-- ✅ End-to-end workflow visualization
-
----
-
-### Metrics & Observability
-
-- ✅ Metrics API
-- ✅ Delivery APIs
-- ✅ Event delivery APIs
-- ✅ Queue state monitoring
-- ✅ Success/failure metrics
-- ✅ Health monitoring
-- ✅ Structured Pino logging
-- ✅ Container-friendly logging
-
----
-
-### Rate Limiting
-
-- ✅ Redis-backed rate limiting
-- ✅ Multi-tier limits
-- ✅ Sliding-window strategy
-- ✅ Fail-open behavior
-- ✅ Demo protection
-- ✅ Visitor counting
-
----
-
-### Docker & Containerization
-
-- ✅ Multi-container architecture
-- ✅ Production Docker images
-- ✅ Multi-stage builds
-- ✅ Separate API container
-- ✅ Separate dashboard container
-- ✅ Separate fan-out worker
-- ✅ Separate webhook worker
-- ✅ PostgreSQL container
-- ✅ Redis container
-- ✅ Docker networking
-- ✅ Docker health checks
-- ✅ Restart policies
-- ✅ Log rotation
-- ✅ `.dockerignore`
-
----
-
-### Infrastructure
-
-- ✅ Docker Compose (development)
-- ✅ Docker Compose (production)
-- ✅ Environment separation
-- ✅ Persistent PostgreSQL volume
-- ✅ Non-persistent Redis
-- ✅ Internal-only infrastructure
-- ✅ Reverse proxy (Nginx)
-- ✅ HTTP keep-alive
-- ✅ Security Groups
-- ✅ Only HTTP/HTTPS publicly exposed
-
----
-
-### Deployment
-
-- ✅ AWS EC2 deployment
-- ✅ Production configuration
-- ✅ Environment variable management
-- ✅ Production migration workflow
-- ✅ Deployment health verification
-- ✅ Operational readiness
-
----
-
-### Project Quality
-
-- ✅ TypeScript (ES Modules)
-- ✅ Strong typing
-- ✅ Modular folder structure
-- ✅ Separation of concerns
-- ✅ Production-oriented architecture
-- ✅ Clean code organization
-- ✅ Scalable foundation
-- ✅ Demo experience
-
----
-
-## Backend Concepts Demonstrated
-
-- ✅ REST APIs
-- ✅ Express.js
-- ✅ TypeScript
-- ✅ PostgreSQL
-- ✅ Prisma ORM
-- ✅ Redis
-- ✅ BullMQ
-- ✅ Background workers
-- ✅ Job queues
-- ✅ Event-driven architecture
-- ✅ Fan-out pattern
-- ✅ Asynchronous processing
-- ✅ At-least-once delivery
-- ✅ Idempotency
-- ✅ Dead Letter Queues
-- ✅ Exponential backoff
-- ✅ Retry strategies
-- ✅ HMAC authentication
-- ✅ Replay protection
-- ✅ Cryptography (AES-256-GCM)
-- ✅ Secret rotation
-- ✅ Timing-safe verification
-- ✅ Rate limiting
-- ✅ Health checks
-- ✅ Structured logging
-- ✅ Docker
-- ✅ Docker Compose
-- ✅ Nginx
-- ✅ Reverse proxy
-- ✅ AWS EC2 deployment
-- ✅ Production operations
-- ✅ Distributed systems fundamentals
+- [x] Event-driven architecture and two-stage fan-out
+- [x] Asynchronous job queues, worker isolation, and Dead Letter Queues
+- [x] At-least-once delivery semantics, exponential backoff, and receiver idempotency
+- [x] Webhook authentication with HMAC-SHA256, replay protection, timing-safe comparison, and zero-downtime secret rotation
+- [x] Secret encryption at rest using AES-256-GCM
+- [x] Sliding-window distributed rate limiting in Redis
+- [x] Multi-container Docker Compose orchestration and Nginx reverse proxying

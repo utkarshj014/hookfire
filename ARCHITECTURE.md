@@ -1,388 +1,363 @@
-# Hookfire: Architecture & System Design Blueprint
+# Hookfire Architecture
 
-This document defines the complete system design, data & control flows, lifecycles, and cryptographic decisions for **Hookfire**-a production-inspired webhook delivery engine.
+Hookfire is an event-driven webhook delivery engine built around a single core idea: accepting an event and delivering it to external subscribers are fundamentally different workloads and should never share the same failure domain.
 
----
+This document explains the mental models, architectural reasoning, end-to-end pipelines, data boundaries, security protocols, and engineering trade-offs across the Hookfire codebase. For local development setup, see [README.md](README.md). For production deployment procedures, see [DEPLOYMENT.md](DEPLOYMENT.md).
 
-## 1. System Blueprint
+## 1. Core Mental Model and Design Reasoning
 
-Hookfire operates as a decoupled, event-driven system. It separates API ingestion (low latency, high availability) from webhook delivery execution (background workers, asynchronous, isolated).
+### Separating the Ingestion Plane from the Delivery Plane
+
+In a naive webhook implementation, the API handler accepts an event, looks up subscribers, and sends HTTP requests before responding. That design couples internal API latency and availability directly to external networks you do not control: slow receivers stall request threads, transient 5xx responses fail caller requests, and a single broken endpoint delays every subscriber behind it.
+
+Hookfire avoids this by splitting the system into three distinct stages:
+
+1. **Ingestion boundary (Express API)**: Validates the schema, persists the immutable event to PostgreSQL, schedules a fan-out job in Redis, and immediately returns `201 Created`.
+2. **Routing stage (Fan-Out Worker)**: Resolves active subscriptions asynchronously, creates isolated delivery records, and fans out one job per target endpoint.
+3. **Execution stage (Webhook Delivery Worker)**: Signs payloads, dispatches HTTP requests concurrently with bounded timeouts, records each attempt, and drives exponential backoff retries or dead-letter handling.
+
+### Dual-Store Responsibility Split
+
+Hookfire divides state between PostgreSQL and Redis based on durability and access pattern:
+
+- **PostgreSQL (durable source of truth)**: Stores everything that must survive process or cache restarts—events, endpoint configurations, encrypted signing keys, delivery state, attempt logs, and receiver idempotency keys.
+- **Redis (ephemeral coordination plane)**: Powers BullMQ job queues, retry delay timers, sliding-window rate-limiter counters, and the demo visitor counter. Even if Redis is flushed or restarted in production, historical audit state remains intact in PostgreSQL.
+
+## 2. System Topology
 
 ```mermaid
 graph LR
-    %% ── Clients ──────────────────────────────────────────────────────────
-    Client([Producer Client])
+    Producer([Producer Client])
     Dashboard([React Dashboard])
 
-    %% ── Core Infrastructure ──────────────────────────────────────────────
-    API[/Express API Server/]
+    API[Express API]
     PG[(PostgreSQL)]
-    Redis[(Redis · BullMQ)]
+    Redis[(Redis / BullMQ)]
 
-    %% ── Background Workers ───────────────────────────────────────────────
-    subgraph Workers [" Background Workers "]
+    subgraph Workers [Independent Worker Processes]
         direction TB
-        FO_Worker[Fan-Out Worker]
-        WH_Worker[Webhook Delivery Worker]
+        Fanout[Fan-Out Worker]
+        Delivery[Webhook Delivery Worker]
     end
 
-    %% ── External ─────────────────────────────────────────────────────────
-    Receiver([Webhook Receiver])
+    Receiver([Target Webhook Receiver])
 
-    %% ── Edges: Ingestion ─────────────────────────────────────────────────
-    Client  -->|"① POST /events"| API
-    Dashboard -->|"Query metrics / DLQ / endpoints"| API
-    API -->|"② Persist event"| PG
-    API -->|"③ Enqueue fan-out job"| Redis
+    Producer -->|POST /events| API
+    Dashboard -->|Metrics, logs, endpoints, DLQ| API
 
-    %% ── Edges: Fan-Out Worker ────────────────────────────────────────────
-    Redis -->|"④ Pull fan-out job"| FO_Worker
-    FO_Worker -->|"⑤ Resolve subscriptions"| PG
-    FO_Worker -->|"⑥ Create Delivery rows"| PG
-    FO_Worker -->|"⑦ Enqueue delivery jobs"| Redis
+    API -->|Persist Event| PG
+    API -->|Enqueue fanout-job| Redis
 
-    %% ── Edges: Webhook Delivery Worker ──────────────────────────────────
-    Redis -->|"⑧ Pull delivery job"| WH_Worker
-    WH_Worker -->|"⑨ Decrypt secret"| PG
-    WH_Worker -->|"⑩ POST webhook (HMAC signed)"| Receiver
-    WH_Worker -->|"⑪ Log attempt & update status"| PG
+    Redis -->|Consume fanout-job| Fanout
+    Fanout -->|Resolve active endpoints| PG
+    Fanout -->|Create Delivery rows| PG
+    Fanout -->|Enqueue deliver-webhook jobs| Redis
 
+    Redis -->|Consume deliver-webhook| Delivery
+    Delivery -->|Read endpoint & decrypt secret| PG
+    Delivery -->|Signed HTTP POST| Receiver
+    Delivery -->|Record DeliveryAttempt & status| PG
 ```
 
----
+Running `api`, `fanout-worker`, and `webhook-worker` as separate OS processes (built from the same TypeScript codebase) allows CPU-bound signing, I/O-bound HTTP dispatch, and inbound API traffic to scale or restart independently without contending on a single Node.js event loop.
 
-## 2. Data Model Blueprint
+## 3. Data Model and Persistence Reasoning
 
-The database uses PostgreSQL as the source of truth, managed via **Prisma 7** with the `@prisma/adapter-pg` driver adapter.
+PostgreSQL is accessed through Prisma 7 using `@prisma/adapter-pg` and the native `pg` pool (`api/src/lib/prisma.ts`, `api/prisma/schema.prisma`).
 
 ```mermaid
 erDiagram
     Event ||--o{ Delivery : "produces"
     WebhookEndpoint ||--o{ Delivery : "targets"
     WebhookEndpoint ||--o{ EndpointSubscription : "subscribes"
-    Delivery ||--|{ DeliveryAttempt : "attempts"
-    Delivery ||--o| ProcessedWebhook : "idempotency key"
+    Delivery ||--o{ DeliveryAttempt : "records"
 
     Event {
         string id PK
-        string eventType "indexed"
-        json   payload
+        string eventType "indexed with createdAt"
+        json payload
         datetime createdAt
     }
 
     Delivery {
-        string   id PK
-        string   eventId    FK
-        string   endpointId FK
-        string   status     "PENDING | SUCCESS | FAILED"
-        int      attemptCount
-        string   latestError   "nullable"
+        string id PK
+        string eventId FK
+        string endpointId FK
+        string status "PENDING | SUCCESS | FAILED"
+        int attemptCount "default 0"
+        string latestError "nullable"
         datetime lastAttemptAt "nullable"
         datetime createdAt
         datetime updatedAt
     }
 
     DeliveryAttempt {
-        string   id PK
-        string   deliveryId   FK "cascade delete"
-        string   status        "PENDING | SUCCESS | FAILED"
-        int      attemptNumber
-        string   errorMessage  "nullable"
+        string id PK
+        string deliveryId FK "cascade delete"
+        string status "PENDING | SUCCESS | FAILED"
+        int attemptNumber
+        string errorMessage "nullable"
         datetime startedAt
         datetime finishedAt
     }
 
     WebhookEndpoint {
-        string   id  PK
-        string   url "unique"
-        string   secretEncrypted
-        string   secretIv
-        string   secretTag
-        string   previousSecretEncrypted "nullable - rotation grace"
-        string   previousSecretIv        "nullable"
-        string   previousSecretTag       "nullable"
-        datetime rotatedAt  "nullable"
-        boolean  isActive   "default true"
+        string id PK
+        string url UK
+        string secretEncrypted
+        string secretIv
+        string secretTag
+        string previousSecretEncrypted "nullable"
+        string previousSecretIv "nullable"
+        string previousSecretTag "nullable"
+        datetime rotatedAt "nullable"
+        boolean isActive "default true"
         datetime createdAt
     }
 
     EndpointSubscription {
-        string   id PK
-        string   endpointId FK "cascade delete"
-        string   eventType      "unique per endpoint"
+        string id PK
+        string endpointId FK "cascade delete"
+        string eventType "unique with endpointId"
         datetime createdAt
     }
 
     ProcessedWebhook {
-        string   id PK
-        string   deliveryId UK
+        string id PK
+        string deliveryId UK
         datetime createdAt
     }
 ```
 
----
+### Modeling Decisions
 
-## 3. Directory Layout & Core Components
+- **Separating current state from execution history**: `Delivery` stores the current rollup (`status`, `attemptCount`, `latestError`, `lastAttemptAt`) for one `(event, endpoint)` pair, while `DeliveryAttempt` stores an append-only row for every try. This keeps paginated dashboard queries fast against a single table while preserving full retry timelines for inspection.
+- **Transactional state alignment**: In `api/src/services/delivery.service.ts`, updating a `DeliveryAttempt` and its parent `Delivery` happens inside `prisma.$transaction`, preventing partial updates where an attempt succeeds or fails without updating the parent status and attempt counter.
+- **Preserving audit integrity on endpoint deletion**: `EndpointSubscription` cascades on endpoint deletion, whereas `Delivery.endpointId` does not. Endpoints with existing delivery records cannot be deleted (`DELETE /endpoints/:id` rejects with HTTP 400); operators deactivate them via `isActive: false` so historical delivery logs never lose their target URL reference.
+- **Normalized topic routing**: Storing subscriptions in `EndpointSubscription` with a composite unique constraint on `(endpoint_id, event_type)` allows indexed subscription lookups and transactional topic replacement on `PATCH /endpoints/:id`.
+- **Database-enforced idempotency**: `ProcessedWebhook` places a unique constraint on `delivery_id`, turning concurrent duplicate delivery checks into an atomic insert rather than a racy read-then-write check.
 
-### A. Backend Layout (`api/src`)
+## 4. Core Pipelines and Failure Semantics
 
-```
-src/
-  +-- config/          # Zod env schema validation (env.ts) & Redis config (redis.ts)
-  +-- controllers/     # HTTP controllers mapping request params to service calls
-  +-- routes/          # Express REST routes (events, deliveries, endpoints, metrics,
-                       #   dlq, demo, health, webhook-test)
-  +-- services/        # Business logic: event, delivery, webhook-endpoint,
-                       #   webhook (HTTP dispatch), queue, idempotency
-  +-- workers/         # BullMQ worker initialization & event listeners
-  +-- processors/      # Job handler functions executed by workers
-  +-- queues/          # BullMQ queue instances (fanoutQueue, webhookQueue)
-  +-- middlewares/     # Cross-cutting concerns: logging (Pino), error handling,
-                       #   Redis sliding-window rate limiter
-  +-- validators/      # Zod payload schema definitions
-  +-- lib/             # Shared singletons: Prisma client, Pino logger, IORedis client
-  +-- utils/           # AES-GCM crypto, HMAC signature utilities
-  +-- index.ts         # API server entry point
-  +-- fanout-worker.entry.ts   # Fan-out worker process entry point
-  +-- webhook-worker.entry.ts  # Webhook delivery worker process entry point
-```
+### End-to-End Event-to-Delivery Pipeline
 
-### B. Frontend Layout (`dashboard/src`)
+```mermaid
+sequenceDiagram
+    participant P as Producer
+    participant A as Express API
+    participant DB as PostgreSQL
+    participant Q as Redis / BullMQ
+    participant FW as Fan-Out Worker
+    participant WW as Webhook Worker
+    participant R as Receiver
 
-```
-src/
-  +-- api/           # Axios client instance (client.ts) targeting the API backend
-  +-- components/    # Presentational views (DeliveryTable, MetricCard, Pagination)
-  +-- hooks/         # Custom React hooks (useDemo.ts - demo orchestration state)
-  +-- pages/         # Page containers (Dashboard.tsx - consolidated main view)
-  +-- types/         # TypeScript definitions matching API response envelopes
-```
+    P->>A: POST /events { eventType, payload }
+    A->>DB: Create Event row
+    A->>Q: Enqueue fanout-job (jobId = event.id)
+    A-->>P: 201 Created
 
-### Key Components
+    Q->>FW: Pull fanout-job
+    FW->>DB: Query active endpoints subscribed to eventType
+    loop Each matched endpoint (Promise.allSettled)
+        FW->>DB: getOrCreateDelivery (PENDING)
+        FW->>Q: Enqueue deliver-webhook (jobId = delivery.id)
+    end
 
-| File                                   | Responsibility                                                         |
-| :------------------------------------- | :--------------------------------------------------------------------- |
-| `config/env.ts`                        | Zod-validates all env vars at startup; process exits on failure        |
-| `middlewares/rate-limit.middleware.ts` | Redis sliding-window rate limiter (4 tiers)                            |
-| `services/delivery.service.ts`         | Transactionally updates delivery + attempt rows in sync                |
-| `services/idempotency.service.ts`      | Prevents duplicate processing via `ProcessedWebhook` unique constraint |
-| `services/queue.service.ts`            | Centralized job enqueueing with retry/retention options                |
-| `utils/crypto.ts`                      | AES-256-GCM encrypt/decrypt for webhook signing secrets                |
-| `utils/signature.ts`                   | HMAC-SHA256 generate & timing-safe verify                              |
-| `routes/webhook-test.routes.ts`        | Built-in receiver endpoint (demo & verification testing)               |
-| `routes/health.routes.ts`              | `GET /health` liveness probe for Docker/orchestrators                  |
+    Q->>WW: Pull deliver-webhook (concurrency 10)
+    WW->>DB: Create DeliveryAttempt (PENDING)
+    WW->>DB: Load endpoint & decrypt secret
+    WW->>R: POST signed payload (10s timeout)
 
----
-
-## 4. Data & Control Flow
-
-### A. Webhook Ingestion & Fan-Out Lifecycle
-
-```
- [Producer Client]
-
-          HTTP POST /events
-         v
-   +-----------+
-     Express   -- 1. Zod payload validation
-     Router    -- 2. Persist Event row in PostgreSQL
-   +-----------+
-
-          3. Enqueue 'fanout-job' in Redis (jobId = eventId)
-         v
-   +-----------+
-     Redis
-   +-----------+
-         v
-          4. Poll and fetch 'fanout-job'
-         v
-   +-----------+
-     Fan-Out   -- 5. Query active WebhookEndpoints subscribed to EventType
-     Worker    -- 6. For each matched endpoint (parallel, isolated):
-   +-----------+       a. getOrCreate Delivery row (status: PENDING)
-                       b. Enqueue 'deliver-webhook' job (jobId = deliveryId)
-                       c. On enqueue failure --> mark Delivery FAILED (fan-out isolation)
+    alt Receiver returns 2xx
+        R-->>WW: 200 OK
+        WW->>DB: Tx: Attempt=SUCCESS, Delivery=SUCCESS
+    else Transient failure & attempts remaining
+        R-->>WW: 5xx / timeout / network error
+        WW->>DB: Tx: Attempt=FAILED, Delivery=PENDING
+        WW-->>Q: Throw Error -> exponential backoff
+    else Attempts exhausted (3) or UnrecoverableError
+        WW->>DB: Tx: Attempt=FAILED, Delivery=FAILED
+        WW-->>Q: Move job to failed set (DLQ)
+    end
 ```
 
-### B. Webhook Delivery Lifecycle
+### Why Two Queues Instead of One
 
-```
-   +-----------+
-      Redis
-   +-----------+
-         v
-          1. Poll and fetch 'deliver-webhook' job
-         v
-   +-----------+
-     Webhook   -- 2. Create DeliveryAttempt (status: PENDING) in PostgreSQL
-     Worker    -- 3. Read endpoint URL & decrypt webhook secret (AES-GCM)
-   +-----------+ -- 4. Sign payload: HMAC-SHA256(timestamp + "." + json_body)
-                -- 5. POST HTTP to target endpoint URL (10s timeout)
+Resolving subscriptions inside `POST /events` would make API ingestion latency grow linearly with the number of subscribers and expose the caller to fan-out failures. Offloading subscription resolution to `fanout-webhook` keeps `POST /events` constant-time (one DB insert and one Redis push).
 
-         +-> [SUCCESS 2xx] --> 6. Update DeliveryAttempt (SUCCESS) & Delivery (SUCCESS)
+Inside `api/src/processors/fanout.processor.ts`, matched endpoints run in parallel under `Promise.allSettled`. Each endpoint wraps `getOrCreateDelivery` and `enqueueWebhookJob` in `retryWithBackoff` (3 retries starting at 500ms with factor 2). If enqueuing still fails for one endpoint after retries and a `Delivery` row was created, that row is explicitly marked `FAILED` with the enqueue error so sibling endpoints continue uninterrupted.
 
-         +-> [FAILURE / Timeout]
+### Deterministic Job IDs as a Coordination Primitive
 
-                +--> 6a. Update DeliveryAttempt (FAILED) with error message
+Both queues reuse domain primary keys as BullMQ job identifiers (`jobId: eventId` for fan-out, `jobId: deliveryId` for delivery):
 
-                +--> 6b. If attemptsMade < maxAttempts (3):
-                         Update Delivery: PENDING, throw error - BullMQ exponential backoff
+- **Queue-level deduplication**: Re-running a fan-out job uses `getOrCreateDelivery` alongside `jobId = deliveryId`, preventing duplicate queued jobs for the same delivery.
+- **Direct DLQ addressing**: When a delivery fails permanently, the dashboard's retry button sends the `Delivery.id` straight to `POST /dlq/:jobId/retry`, which looks up and replays the exact BullMQ job without maintaining a separate job-ID mapping table.
 
-                +--> 6c. If attemptsMade >= maxAttempts (or UnrecoverableError):
-                          Update Delivery: FAILED - job moves to BullMQ failed set (DLQ)
-```
+### Transient vs. Unrecoverable Failures
 
----
+Not all failures benefit from retrying:
 
-## 5. Lifecycles & State Transitions
+- **Retryable errors**: HTTP timeouts (10s limit on Axios), 4xx/5xx receiver responses, network errors, and inactive endpoints (`isActive: false` throws a standard `Error`, allowing transient maintenance toggles to recover on retry).
+- **Unrecoverable errors**: Missing `Event`, missing `WebhookEndpoint`, or AES-GCM secret decryption failure throw BullMQ's `UnrecoverableError`, immediately transitioning `Delivery` to `FAILED` without burning retry cycles.
 
-### A. Delivery Status Transitions
+### Delivery State Machine and Backoff Policy
 
 ```mermaid
 stateDiagram-v2
-    [*] --> PENDING : Event Ingested & Delivery Row Created
+    [*] --> PENDING : Event ingested & Delivery created
 
     state Delivery_Worker {
-        PENDING --> SUCCESS : "Receiver returns 2xx"
-        PENDING --> PENDING : "Failure & attemptCount < 3 (Backoff scheduled)"
-        PENDING --> FAILED : "Failure & attemptCount >= 3 (Retries exhausted)"
+        PENDING --> SUCCESS : Receiver returns 2xx
+        PENDING --> PENDING : Recoverable failure & attempt < 3
+        PENDING --> FAILED : Retries exhausted or UnrecoverableError
     }
 
-    FAILED --> PENDING : "Operator triggers manual DLQ retry via API"
+    FAILED --> PENDING : Operator triggers POST /dlq/:jobId/retry
 ```
 
-### B. Request Execution Pipeline
+BullMQ schedules retries using `initialDelay * 2^(attemptsMade - 1)`. Standard events use a 1,000ms base delay (retrying after 1s, then 2s), while `demo.*` events use a 4,000ms base delay (4s, then 8s) so intermediate states remain visible in the UI. Both queues cap retained history (`1,000` completed jobs and `5,000` failed jobs) to bound Redis memory growth.
 
-All API requests pass through this ordered middleware stack:
+## 5. HTTP Request Pipeline and Traffic Protection
 
-```
+Every inbound HTTP request passes through an ordered middleware pipeline in `api/src/index.ts`:
+
+```text
 Request
-  --> [Pino HTTP Logger]
-  --> [CORS Origin Validator]
-  --> [Rate Limiter (Redis Sliding Window)]   # route-specific tier applied
-  --> [Body Parser: JSON (50kb) or Raw (256kb for /webhook-test)]
-  --> [Zod Schema Validator]
-  --> [Route Handler / Controller]
-  --> Response
-        | (on error)
-        v
-  [Centralized Error Middleware] --> Standard JSON Error Response
+  --> Pino HTTP Logger (method, URL, status code)
+  --> CORS Origin Check (strict array membership against ALLOWED_ORIGINS)
+  --> Route Branch:
+        ├── /webhook-test --> ingestionLimiter --> express.raw (256kb) --> Receiver Router
+        └── All other routes --> express.json (50kb) --> Tier Rate Limiter --> Zod Validator --> Controller
+  --> Centralized Error Middleware (4xx passes message; 5xx logs stack & returns generic message)
 ```
 
-**Rate Limiter Tiers** (sliding window, Redis-backed, fail-open):
+### Pipeline Design Decisions
 
-| Tier                     | Route Scope                   | Limit       |
-| :----------------------- | :---------------------------- | :---------- |
-| `ingestionLimiter`       | `POST /webhook-test`          | 600 req/min |
-| `readLimiter`            | Dashboard read endpoints      | 300 req/min |
-| `writeLimiter`           | Config/registration endpoints | 60 req/min  |
-| `strictOperationLimiter` | Event dispatch, demo start    | 15 req/min  |
+- **Raw body isolation**: Webhook signature verification requires exact wire bytes because JSON parsing and re-stringifying can alter whitespace or key order. Mounting `express.raw` exclusively on `/webhook-test` (with a 256kb ceiling) keeps cryptographic verification exact while enforcing a tighter 50kb JSON limit across control-plane routes.
+- **Exact-match CORS validation**: `ALLOWED_ORIGINS` is parsed once at startup into a string array. Origin checks use strict `includes(origin)` membership rather than regular expressions or substring checks, avoiding domain-suffix spoofing while allowing server-to-server calls without an `Origin` header.
+- **Distributed sliding-window rate limiting**: `api/src/middlewares/rate-limit.middleware.ts` avoids fixed-window boundary spikes by storing request timestamps in Redis sorted sets per client IP (reading the first address in `X-Forwarded-For`). Each request runs an atomic `MULTI` transaction (`ZREMRANGEBYSCORE`, `ZCARD`, `ZADD`, `EXPIRE`) and emits standard `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` headers.
+- **Fail-open availability**: If Redis is unreachable, the rate limiter logs the error and calls `next()`, choosing temporary loss of throttling over taking down the entire API.
 
----
+| Tier                     | Window Limit  | Protected Operations                                         |
+| :----------------------- | :------------ | :----------------------------------------------------------- |
+| `ingestionLimiter`       | 600 req / min | `POST /webhook-test`                                         |
+| `readLimiter`            | 300 req / min | Dashboard polling and inspection (`GET` endpoints)           |
+| `writeLimiter`           | 60 req / min  | Endpoint CRUD, secret rotation, visitor counter              |
+| `strictOperationLimiter` | 15 req / min  | `POST /events`, `POST /dlq/:jobId/retry`, `POST /demo/start` |
 
-## 6. Cryptography & Security Specifications
+`GET /` and `GET /health` are unthrottled so orchestrator probes never fail due to rate limits.
 
-### A. Secret Encryption-at-Rest (`AES-256-GCM`)
+## 6. Security, Trust Boundaries, and Receiver Protocol
 
-To prevent raw database leaks from exposing client webhook signing keys:
+Hookfire enforces security across three boundaries: storage, transport, and consumption.
 
-1. A random **12-byte IV** is generated per secret.
-2. The secret is encrypted with the IV and the `ENCRYPTION_KEY` (exactly 32 bytes).
-3. The **GCM authentication tag** is extracted post-encryption.
-4. The DB stores hex-encoded `secretEncrypted`, `secretIv`, and `secretTag`.
-5. Decryption is in-memory during worker execution; plaintext secrets are never persisted.
+### Secret Encryption at Rest (AES-256-GCM)
 
-### B. Webhook Signature Construction & Headers
+Storing plaintext signing secrets in PostgreSQL turns any SQL dump or read-replica leak into a key compromise. `api/src/utils/crypto.ts` encrypts secrets before persistence using AES-256-GCM with a 32-byte `ENCRYPTION_KEY` and a fresh random 12-byte IV per secret. The ciphertext, IV, and GCM authentication tag are stored as hex strings; plaintext secrets exist only briefly at creation/rotation (`rawSecret` returned once) and in memory during worker signing or test verification.
 
-$$\text{Payload} = \text{timestamp} \mathbin{\Vert} \text{"."} \mathbin{\Vert} \text{rawBody}$$
+### Request Signing, Replay Defense, and Secret Rotation
 
-$$\text{Signature} = \text{HMAC-SHA256}(\text{Payload},\ \text{SecretKey})$$
+```mermaid
+flowchart LR
+    Payload["timestamp + '.' + rawBody"] --> HMAC["HMAC-SHA256 (active key)"]
+    PrevKey["previous key (if rotatedAt < 24h)"] --> PrevHMAC["HMAC-SHA256 (previous key)"]
+    HMAC --> Header["X-Hookfire-Signature: v1=...[,v0=...]"]
+    PrevHMAC --> Header
+    Header --> Receiver["Receiver checks: |now - ts| <= 300s -> timingSafeEqual -> ProcessedWebhook insert"]
+```
 
-- **`X-Hookfire-Signature`**: `v1=<active_sig_hex>[,v0=<previous_sig_hex>]`
-  - `v1` = current active secret; `v0` = previous secret (during 24h rotation grace period)
-- **`X-Hookfire-Timestamp`**: Unix epoch seconds of dispatch
-- **`X-Hookfire-Delivery-Id`**: Delivery ID for receiver-side idempotency checks
+- **Timestamp binding**: Signing `${timestamp}.${rawBody}` binds the dispatch timestamp to the payload body so neither can be modified independently.
+- **Zero-downtime rotation**: `POST /endpoints/:id/rotate-secret` shifts the active encrypted secret fields into `previousSecret*` columns and sets `rotatedAt`. For 24 hours, outbound dispatches include both `v1` (new secret) and `v0` (previous secret), allowing receivers to swap keys without dropping webhooks.
+- **Reference receiver verification (`/webhook-test`)**: Rejects timestamps outside a 300-second window (`401`), compares decoded hex signatures via `crypto.timingSafeEqual` to prevent timing side-channels, and acquires an idempotency lock in `ProcessedWebhook` (catching Prisma unique violation `P2002` to return `200` safely on duplicate deliveries).
 
-### C. Receiver-Side Verification Protocol
+## 7. Dashboard Architecture and Demo Engine
 
-1. **Replay Protection**: Reject if `|now - X-Hookfire-Timestamp| > 300s` (5 min).
-2. **Local Signature**: Reconstruct `HMAC-SHA256(timestamp.rawBody, sharedSecret)`.
-3. **Timing-Safe Comparison**: Use `crypto.timingSafeEqual()` (constant-time) to compare.
-4. **Raw Body**: Compute against the raw buffer to avoid JSON normalization drift.
-5. **Idempotency**: Use `X-Hookfire-Delivery-Id` to insert into `ProcessedWebhook`; the unique constraint prevents duplicate processing.
+### Frontend Control Loop (`dashboard/src`)
 
-### D. CORS Origin Whitelisting
+The React 19 + Vite SPA (`dashboard/src/pages/Dashboard.tsx`) communicates with the API through a centralized Axios client (`dashboard/src/api/client.ts`) configured via `VITE_API_URL`. State is organized into three tabs without client-side URL routing:
 
-`env.ALLOWED_ORIGINS` is parsed from a comma-separated string into a `string[]` at startup. Incoming origins are checked via strict array membership (`includes(origin)`), not substring matching, to prevent domain-hijack vectors.
+- **Deliveries tab**: Renders aggregate database metrics (`MetricCard`), live BullMQ `webhook-delivery` counts (`QueueObservability`), a server-paginated and status-filtered `DeliveryTable`, and a `DeliveryDetailModal` showing attempt timelines, errors, raw payload JSON, and a DLQ retry trigger for `FAILED` deliveries. Auto-refresh polls every 5 seconds normally and accelerates to 2 seconds while a demo run is active.
+- **Endpoints tab**: Manages endpoint registration, URL/subscription editing, active status toggles, secret rotation with one-time secret reveal (`SecretDisplayModal`), and guarded deletion when delivery history is empty.
+- **Test Dispatcher tab**: Allows manual publishing of custom or preset events directly to `POST /events`.
 
----
+### Deterministic Demo Orchestrator (`routes/demo.routes.ts`)
 
-## 7. Queue Mechanics & Retry Policies
+To make queue backlogs, retries, and DLQ recovery immediately observable on a public instance, the demo system coordinates three pieces:
 
-### A. Queue Parameters
+1. **Shared run lock and reset**: `POST /demo/start` enforces a single concurrent simulation (`75s` dispatch window + `15s` buffer), clears all database tables, obliterates both BullMQ queues, and seeds four demo endpoints (`${APP_URL}/webhook-test?endpoint=a..d`) plus one standard endpoint.
+2. **Batched traffic**: `runOrchestrator` dispatches 150 `demo.*` events in 30 batches of 5 every 2.5 seconds while `useDemo.ts` tracks visitor identity (`hookfire:visitor_counter`) and synchronized countdown state.
+3. **Deterministic failure injection**: Inside `deliverWebhookJob`, `demo.*` events introduce a 900ms delay (keeping jobs visible in the `active` queue state) and predictable failures—`demo.payment.succeeded` fails attempt 1, `demo.invoice.failed` fails attempts 1–2, and `demo.refund.processed` exhausts all 3 attempts into the DLQ, then succeeds on endpoints `a`/`c` and stays failing on `b`/`d` when manually retried.
 
-| Parameter                   | Value                               | Notes                          |
-| :-------------------------- | :---------------------------------- | :----------------------------- |
-| **Max Retry Attempts**      | `3`                                 | Per delivery job               |
-| **Retry Backoff Type**      | `exponential`                       | BullMQ built-in                |
-| **Initial Backoff Delay**   | `1,000ms` (prod) / `4,000ms` (demo) | Configurable via `isDemo` flag |
-| **Delivery Concurrency**    | `10` (demo)                         | Tunable; production target: 50 |
-| **Job Retention (Success)** | `1,000` entries                     | `removeOnComplete`             |
-| **Job Retention (Failed)**  | `5,000` entries                     | `removeOnFail` - DLQ pool      |
-| **Fan-Out Job ID**          | `eventId`                           | BullMQ deduplication           |
-| **Delivery Job ID**         | `deliveryId`                        | BullMQ deduplication           |
+## 8. Codebase Organization
 
-### B. Exponential Backoff Schedule
+```text
+hookfire/
+├── api/
+│   ├── prisma/                # Prisma 7 schema and SQL migrations
+│   └── src/
+│       ├── config/            # Zod env validation (env.ts) and Redis connection options
+│       ├── controllers/       # Thin HTTP handlers mapping requests to services
+│       ├── lib/               # Singletons: PrismaClient, Pino logger, shared IORedis client
+│       ├── middlewares/       # Logging, CORS, Redis sliding-window rate limiter, error handler
+│       ├── processors/        # Job handlers (fanout.processor.ts, webhook.processor.ts)
+│       ├── queues/            # BullMQ queue definitions (fanout-webhook, webhook-delivery)
+│       ├── routes/            # Express routers for all 8 API domains
+│       ├── services/          # Business logic (event, delivery, endpoint, webhook, queue, idempotency)
+│       ├── utils/             # AES-256-GCM crypto and HMAC-SHA256 signature helpers
+│       ├── validators/        # Zod schemas for events and endpoints
+│       ├── workers/           # BullMQ Worker registration and event hooks
+│       ├── index.ts           # Express server entry point
+│       ├── fanout-worker.entry.ts
+│       └── webhook-worker.entry.ts
+└── dashboard/
+    ├── nginx.conf             # Production SPA fallback and API HTTP/1.1 reverse proxy
+    └── src/
+        ├── api/               # Axios client (client.ts)
+        ├── components/        # Tabs, tables, metric cards, queue panel, modals, demo banner
+        ├── hooks/             # useDemo.ts (visitor tracking & countdown polling)
+        ├── pages/             # Dashboard.tsx
+        └── types/             # TypeScript API response contracts
+```
 
-$$\text{Delay} = \text{Initial Delay} \times 2^{\text{attemptsMade} - 1}$$
+## 9. API Contract
 
-For production (`initialDelay = 1,000ms`):
+| Method   | Path                           | Rate Limiter             | Purpose                                                                                                 |
+| :------- | :----------------------------- | :----------------------- | :------------------------------------------------------------------------------------------------------ |
+| `GET`    | `/`                            | None                     | Basic liveness banner                                                                                   |
+| `GET`    | `/health`                      | None                     | Verifies PostgreSQL (`SELECT 1`) and Redis (`PING`) (`200` / `503`)                                     |
+| `POST`   | `/events`                      | `strictOperationLimiter` | Validate `{ eventType, payload }`, persist `Event`, queue fan-out (`201`)                               |
+| `GET`    | `/events`                      | `readLimiter`            | List all events                                                                                         |
+| `GET`    | `/events/:id`                  | `readLimiter`            | Fetch single event (`404` if missing)                                                                   |
+| `GET`    | `/events/:id/deliveries`       | `readLimiter`            | Fetch deliveries associated with an event                                                               |
+| `GET`    | `/deliveries`                  | `readLimiter`            | Paginated deliveries (`page`, `limit` up to 100, optional `status` filter)                              |
+| `GET`    | `/deliveries/:id`              | `readLimiter`            | Fetch delivery with `event`, `endpoint`, and ordered `attempts`                                         |
+| `GET`    | `/metrics`                     | `readLimiter`            | Aggregate totals and `successRate` percentage                                                           |
+| `GET`    | `/metrics/queues`              | `readLimiter`            | Live BullMQ `webhook-delivery` counts (`waiting`, `active`, `completed`, `failed`, `delayed`)           |
+| `GET`    | `/dlq`                         | `readLimiter`            | List up to 100 failed jobs in `webhook-delivery`                                                        |
+| `POST`   | `/dlq/:jobId/retry`            | `strictOperationLimiter` | Replay a failed BullMQ job (`jobId` equals `deliveryId`)                                                |
+| `GET`    | `/endpoints`                   | `readLimiter`            | List endpoints with subscriptions and delivery counts                                                   |
+| `POST`   | `/endpoints`                   | `writeLimiter`           | Register endpoint (`url`, optional `secret` >= 8 chars, `subscriptions` >= 1); returns `rawSecret` once |
+| `PATCH`  | `/endpoints/:id`               | `writeLimiter`           | Update `url`, `isActive`, or replace `subscriptions` transactionally                                    |
+| `DELETE` | `/endpoints/:id`               | `writeLimiter`           | Delete endpoint (`400` if delivery history exists)                                                      |
+| `POST`   | `/endpoints/:id/rotate-secret` | `writeLimiter`           | Rotate signing secret (optional `secret` >= 8 chars), start 24h overlap, return `rawSecret`             |
+| `POST`   | `/demo/start`                  | `strictOperationLimiter` | Reset state, seed demo endpoints, launch 90s demo run                                                   |
+| `GET`    | `/demo/status`                 | `readLimiter`            | Return current demo lock status and timestamps                                                          |
+| `POST`   | `/demo/visitor`                | `writeLimiter`           | Increment Redis visitor counter and return `Visitor #<n>`                                               |
+| `POST`   | `/webhook-test`                | `ingestionLimiter`       | Built-in HMAC-verified, idempotent receiver endpoint                                                    |
 
-| Attempt | Executed After | Outcome if Failed        |
-| :------ | :------------- | :----------------------- |
-| 1       | Immediately    | Retry in **1,000ms**     |
-| 2       | +1s            | Retry in **2,000ms**     |
-| 3       | +2s            | --> DLQ (`failed` state) |
+### Contract Examples
 
-### C. Fan-Out Resilience
-
-The fan-out processor uses an internal `retryWithBackoff` (3 retries, 500ms base, factor 2) when enqueuing delivery jobs. Each endpoint's delivery pipeline is independently isolated - a failure for one endpoint does not block others (`Promise.allSettled`).
-
----
-
-## 8. API Reference
-
-### Endpoints
-
-| Method  | Path                           | Description                                    |
-| :------ | :----------------------------- | :--------------------------------------------- |
-| `POST`  | `/events`                      | Ingest an event; triggers fan-out              |
-| `GET`   | `/deliveries`                  | List deliveries with filtering                 |
-| `GET`   | `/metrics`                     | Dashboard aggregate metrics                    |
-| `GET`   | `/dlq`                         | List failed jobs in BullMQ DLQ                 |
-| `POST`  | `/dlq/:jobId/retry`            | Manually retry a DLQ job                       |
-| `GET`   | `/endpoints`                   | List webhook endpoints                         |
-| `POST`  | `/endpoints`                   | Register a new webhook endpoint                |
-| `PATCH` | `/endpoints/:id/rotate-secret` | Rotate endpoint signing secret                 |
-| `POST`  | `/demo/start`                  | Start automated demo scenario                  |
-| `GET`   | `/demo/status`                 | Query demo run state                           |
-| `GET`   | `/health`                      | Liveness probe (PostgreSQL + Redis)            |
-| `POST`  | `/webhook-test`                | Built-in HMAC-verified receiver (demo/testing) |
-
-### A. Event Ingestion (`POST /events`)
-
-**Request** (`CreateEventSchema`):
+`POST /events` request and `201 Created` response:
 
 ```json
+// Request
 {
   "eventType": "payment.succeeded",
   "payload": { "id": "evt_943892", "amount": 2500, "currency": "usd" }
 }
-```
 
-**Response `201 Created`**:
-
-```json
+// Response (201)
 {
   "success": true,
   "message": "Event created successfully",
@@ -395,21 +370,17 @@ The fan-out processor uses an internal `retryWithBackoff` (3 retries, 500ms base
 }
 ```
 
-### B. Webhook Endpoint Creation (`POST /endpoints`)
-
-**Request** (`CreateWebhookEndpointSchema`):
+`POST /endpoints` request and `201 Created` response:
 
 ```json
+// Request
 {
   "url": "https://api.merchant.com/webhooks/incoming",
-  "secret": "my-secure-webhook-passphrase-value",
+  "secret": "my-secure-webhook-passphrase",
   "subscriptions": ["payment.succeeded", "payment.failed"]
 }
-```
 
-**Response `201 Created`**:
-
-```json
+// Response (201)
 {
   "success": true,
   "message": "Webhook endpoint created successfully",
@@ -418,7 +389,7 @@ The fan-out processor uses an internal `retryWithBackoff` (3 retries, 500ms base
     "url": "https://api.merchant.com/webhooks/incoming",
     "isActive": true,
     "createdAt": "2026-07-02T14:00:00.000Z",
-    "rawSecret": "my-secure-webhook-passphrase-value",
+    "rawSecret": "my-secure-webhook-passphrase",
     "subscriptions": [
       { "eventType": "payment.succeeded" },
       { "eventType": "payment.failed" }
@@ -427,157 +398,58 @@ The fan-out processor uses an internal `retryWithBackoff` (3 retries, 500ms base
 }
 ```
 
----
+## 10. Configuration and Container Topology
 
-## 9. Containerization & Environment Configuration
+Hookfire validates configuration at startup using Zod (`api/src/config/env.ts`) and exits immediately if required variables are missing or malformed:
 
-### Service Topology
+| Variable          | Scope         | Required | Default       | Role                                                                           |
+| :---------------- | :------------ | :------- | :------------ | :----------------------------------------------------------------------------- |
+| `DATABASE_URL`    | API / Workers | Yes      | —             | PostgreSQL connection string for Prisma and `pg`                               |
+| `REDIS_HOST`      | API / Workers | Yes      | —             | Redis hostname (`localhost` bare-metal, `redis` in Compose)                    |
+| `REDIS_PORT`      | API / Workers | No       | `6379`        | Redis TCP port                                                                 |
+| `REDIS_PASSWORD`  | API / Workers | No       | `""`          | Redis authentication password                                                  |
+| `ENCRYPTION_KEY`  | API / Workers | Yes      | —             | Exact 32-character master key for AES-256-GCM                                  |
+| `WEBHOOK_SECRET`  | API           | Yes      | —             | Fallback HMAC secret for `/webhook-test`                                       |
+| `ALLOWED_ORIGINS` | API           | Yes      | —             | Comma-separated CORS origin whitelist                                          |
+| `APP_URL`         | API           | Yes      | —             | Base URL used for seeded demo receiver endpoints                               |
+| `PORT`            | API           | No       | `3000`        | Express server port                                                            |
+| `NODE_ENV`        | API / Workers | No       | `development` | `development`, `production`, or `test`                                         |
+| `LOG_LEVEL`       | API / Workers | No       | `info`        | Minimum Pino log level (`api/src/lib/logger.ts`)                               |
+| `VITE_API_URL`    | Dashboard     | Dev only | —             | API base URL compiled into the Vite bundle; omitted in production behind Nginx |
 
-| Service        | Compose Name     | Port (Dev)  | Port (Prod) | Image / Source                   |
-| :------------- | :--------------- | :---------- | :---------- | :------------------------------- |
-| PostgreSQL     | `postgres`       | `5432:5432` | internal    | `postgres:16-alpine`             |
-| Redis          | `redis`          | `6379:6379` | internal    | `redis:8-alpine`                 |
-| API Server     | `api`            | `3000:3000` | internal    | `api/Dockerfile.dev\|prod`       |
-| Fan-Out Worker | `fanout-worker`  |             |             | same image as API                |
-| Webhook Worker | `webhook-worker` |             |             | same image as API                |
-| Dashboard      | `dashboard`      | `5173:5173` | `80:80`     | `dashboard/Dockerfile.dev\|prod` |
+Three Compose definitions organize runtime environments: `docker-compose.dev.yml` (hot-reload containers), `docker-compose.infra.yml` (Redis only for bare-metal runs), and `docker-compose.prod.yml` (multi-stage builds where workers reuse the compiled API image, PostgreSQL and Redis remain internal-only, Redis runs without disk persistence, and Nginx serves the SPA while proxying API paths over HTTP/1.1 keep-alive).
 
-### Key Design Points
+## 11. Architectural Trade-offs and Evolution
 
-- **Dual Compose Files**: `docker-compose.dev.yml` uses `Dockerfile.dev` (hot-reload via tsx/Vite). `docker-compose.prod.yml` uses `Dockerfile.prod` (compiled Node/Nginx static bundle).
-- **Shared Worker Image**: `fanout-worker` and `webhook-worker` reuse the API image, distinguished only by their startup `command` override.
-- **Port Exposure**: Dev binds `5432` and `6379` to the host for direct access. Prod omits these host bindings - services communicate only on the Docker internal network.
-- **Redis Prod Mode**: Persistence disabled (`--save "" --appendonly no`) - queue state is ephemeral by design.
-- **Health Checks**: `api` exposes `GET /health` (checks Postgres + Redis). `dashboard` probes its Nginx port. Both used as Compose `depends_on` conditions.
-- **Nginx HTTP Keep-Alive**: The production reverse proxy uses HTTP/1.1 (`proxy_http_version 1.1`), implicitly enabling persistent TCP connections (keep-alive) to backend services.
-- **Env Hierarchy**: Root `.env` supplies Compose variable substitution. `api/.env` and `dashboard/.env` are for bare-metal dev runs.
+### Intentional Trade-offs
 
-### Environment Variables
+| Design Choice                            | Engineering Rationale                                                             | Known Trade-off                                                                                              |
+| :--------------------------------------- | :-------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------- |
+| Two-stage queue (`fanout` -> `delivery`) | Isolates ingestion latency and prevents one failing receiver from blocking others | Adds an extra Redis hop and transient queue memory overhead                                                  |
+| BullMQ failed set as DLQ                 | Reuses `job.retry()` and `getFailed()` without maintaining a second DLQ table     | Failed jobs live in Redis memory and are capped at `5,000` entries                                           |
+| Non-transactional DB + Redis ingestion   | Keeps `POST /events` fast without holding database locks across network calls     | If Redis fails immediately after PostgreSQL commits `Event`, the event persists without a queued fan-out job |
+| AES-256-GCM at rest                      | Protects stored signing secrets against raw database leaks                        | Requires per-delivery decryption and careful lifecycle of `ENCRYPTION_KEY`                                   |
+| 24-hour dual-signature rotation          | Lets receivers roll keys cleanly with zero downtime                               | Receivers must parse comma-delimited `v1`/`v0` signatures                                                    |
+| Fail-open Redis rate limiter             | Keeps API traffic flowing during transient Redis outages                          | Rate limits are temporarily unenforced while Redis is unreachable                                            |
+| Ephemeral Redis in production            | Minimal operational footprint on a single-node host                               | In-flight queue jobs and rate-limit windows do not survive a Redis container restart                         |
 
-**Root `.env`** — Compose-level substitution; consumed by all containers:
+### Planned Scalability Adaptations
 
-| Variable            | Required | Default / Example                                                | Description                                     |
-| :------------------ | :------- | :--------------------------------------------------------------- | :---------------------------------------------- |
-| `POSTGRES_USER`     | ✅       | `postgres`                                                       | PostgreSQL superuser name                       |
-| `POSTGRES_PASSWORD` | ✅       | `postgres`                                                       | PostgreSQL superuser password                   |
-| `POSTGRES_DB`       | —        | `hookfire`                                                       | Database name                                   |
-| `REDIS_PASSWORD`    | ✅       | `my-redis-secure-password`                                       | Redis auth password                             |
-| `ENCRYPTION_KEY`    | ✅       | _(32 chars)_                                                     | AES-256-GCM master key — exactly 32 bytes       |
-| `WEBHOOK_SECRET`    | ✅       | `global-webhook-fallback-secret`                                 | Global fallback signing secret (test receiver)  |
-| `ALLOWED_ORIGINS`   | ✅       | `http://localhost:5173,http://localhost:3000`                    | Comma-separated CORS origin whitelist           |
-| `PORT`              | —        | `3000`                                                           | API server port                                 |
-| `VITE_API_URL`      | ✅       | `http://localhost:3000`                                          | Dashboard -> API base URL (consumed in browser) |
-| `APP_URL`           | ✅       | `http://api:3000` _(Docker)_ / `http://localhost:3000` _(local)_ | API base URL for demo receiver URLs             |
+1. **Transactional Outbox Pattern**: Write an outbox record inside the `Event` transaction and relay it to `fanoutQueue` asynchronously, closing the dual-write gap between PostgreSQL and Redis.
+2. **Per-Endpoint Concurrency Isolation**: Route noisy or slow endpoints into dedicated BullMQ rate-limit groups or tiered queues so a single degraded target cannot saturate shared worker concurrency.
+3. **Graceful Worker Shutdown**: Handle `SIGTERM` and `SIGINT` in worker entry points with `worker.close()`, allowing active HTTP dispatches to finish before container shutdown.
+4. **Circuit Breaker Auto-Deactivation**: Automatically toggle `isActive: false` after sustained consecutive delivery failures to stop spending retry capacity on permanently dead endpoints.
+5. **Expanded Querying and Virtualized UI**: Add server-side search and date filtering on deliveries alongside windowed table rendering for high-volume histories.
 
-**`api/.env`** — Backend bare-metal runs only (overrides Compose env):
+## 12. Technology Stack
 
-| Variable          | Required | Default / Example                                                      | Description                           |
-| :---------------- | :------- | :--------------------------------------------------------------------- | :------------------------------------ |
-| `DATABASE_URL`    | ✅       | `postgresql://username:password@localhost:5432/hookfire?schema=public` | Prisma connection string              |
-| `REDIS_HOST`      | ✅       | `localhost` _(local)_ / `redis` _(Docker)_                             | Redis hostname                        |
-| `REDIS_PORT`      | —        | `6379`                                                                 | Redis port                            |
-| `REDIS_PASSWORD`  | ✅       | `my-redis-secure-password`                                             | Redis auth password                   |
-| `ENCRYPTION_KEY`  | ✅       | _(32 chars)_                                                           | AES-256-GCM master key                |
-| `WEBHOOK_SECRET`  | ✅       | `global-webhook-fallback-secret`                                       | Global fallback signing secret        |
-| `ALLOWED_ORIGINS` | ✅       | `http://localhost:5173,http://localhost:3000`                          | Comma-separated CORS origin whitelist |
-| `PORT`            | —        | `3000`                                                                 | API server port                       |
-| `NODE_ENV`        | —        | `development`                                                          | Runtime environment                   |
-| `APP_URL`         | ✅       | `http://localhost:3000`                                                | API base URL for demo receiver URLs   |
-
-**`dashboard/.env`** — Frontend bare-metal runs only:
-
-| Variable       | Required | Default / Example       | Description                           |
-| :------------- | :------- | :---------------------- | :------------------------------------ |
-| `VITE_API_URL` | ✅       | `http://localhost:3000` | Target API URL (runs in host browser) |
-
----
-
-## 10. Local Development & Operational Commands
-
-### A. Option 1: Unified Containerized Stack (Recommended)
-
-```bash
-# 1. Configure environment
-cp .env.example .env
-
-# 2. Start all services
-docker compose -f docker-compose.dev.yml up -d --build
-
-# 3. Apply database schema
-docker compose -f docker-compose.dev.yml exec api npx prisma db push
-
-# 4. Monitor logs
-docker compose -f docker-compose.dev.yml logs -f
-
-# 5. Shutdown (with -v to remove volumes)
-docker compose -f docker-compose.dev.yml down -v
-```
-
-### B. Option 2: Bare-Metal Multi-Process
-
-Requires: Node.js v20+, PostgreSQL, Redis locally (or via Docker).
-
-```bash
-# 1. Start Redis (dedicated infra-only compose file)
-docker compose -f docker-compose.infra.yml up -d
-# Postgres must be running locally or started separately
-
-# 2. Configure and migrate
-cp api/.env.example api/.env          # Set localhost DB/Redis URLs
-cp dashboard/.env.example dashboard/.env
-cd api && npm install && npx prisma db push && npx prisma generate
-
-# 3. Start each process in a separate terminal
-cd api && npm run dev                       # API server
-cd api && npm run fanout-worker             # Fan-out worker
-cd api && npm run webhook-worker            # Webhook delivery worker
-cd dashboard && npm install && npm run dev  # Dashboard (Vite)
-```
-
----
-
-## 11. Core Architectural Trade-offs
-
-| Design Choice                          | Rationale                                                                                                 | Trade-offs                                                            |
-| :------------------------------------- | :-------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------- |
-| **Two-Stage Fan-Out Queue**            | Isolates ingestion API from subscription resolution; a failing endpoint cannot block deliveries to others | Extra Redis memory for transient jobs; small added scheduling latency |
-| **BullMQ DLQ**                         | Reuses BullMQ's `failed` state; `job.retry()` enables seamless manual retries from the dashboard          | Failed jobs occupy Redis memory; `removeOnFail` limits must be tuned  |
-| **AES-256-GCM At-Rest Encryption**     | Secures signing secrets against raw DB leaks                                                              | Decryption overhead per delivery; single master key dependency        |
-| **Timing-Safe HMAC Verification**      | Constant-time comparison neutralizes timing side-channel attacks                                          | Requires uniform buffer lengths; minor strictness overhead            |
-| **Secret Rotation Grace Period (24h)** | Dual-signature delivery (`v1` + `v0`) lets receivers migrate secrets with zero downtime                   | Increases signature header complexity on both sides                   |
-| **Redis Sliding-Window Rate Limiter**  | Custom per-tier limits; fail-open on Redis failure prevents user-visible disruption                       | Requires Redis availability; per-IP state occupies memory             |
-| **Vite React SPA Dashboard**           | Stateless static bundle; no backend session state                                                         | Requires CORS configuration; client-side polling for metric freshness |
-| **Prisma + pg Driver Adapter**         | Type-safe ORM with Prisma v7 native pg adapter for optimal connection handling                            | Schema changes require `prisma db push` or migration steps            |
-
----
-
-## 12. Tech Stack Versions
-
-| Component        | Technology                  | Version                     |
-| :--------------- | :-------------------------- | :-------------------------- |
-| API Runtime      | Node.js + TypeScript (tsx)  | Node >= 20, TS ^6.0         |
-| Web Framework    | Express                     | ^5.2                        |
-| ORM              | Prisma + @prisma/adapter-pg | ^7.8                        |
-| Database         | PostgreSQL                  | 16-alpine                   |
-| Queue            | BullMQ + IORedis            | BullMQ ^5.79, IORedis ^5.4  |
-| Cache / Broker   | Redis                       | 8-alpine                    |
-| Validation       | Zod                         | ^4.4                        |
-| HTTP Client      | Axios                       | ^1.18                       |
-| Logger           | Pino + pino-http            | Pino ^10.3                  |
-| Dashboard        | React + Vite                | React ^19.2, Vite ^8.1      |
-| Routing          | React Router DOM            | ^7.18                       |
-| Containerization | Docker Compose              | Dev + Prod separate configs |
-
----
-
-## 13. Future Adaptations & Scalability
-
-1. **Transactional Outbox Pattern**: Eliminate the gap where Postgres commits but Redis is down before fan-out enqueue. Write outbox tasks in the same DB transaction; a publisher reads and dispatches them.
-
-2. **Rate Limiting per Endpoint**: A single high-traffic endpoint can exhaust worker slots. Use BullMQ rate-limit configs or dedicated queues per service tier to provide concurrency isolation.
-
-3. **Graceful Worker Shutdown**: Handle `SIGTERM`/`SIGINT` by calling `worker.close()`, draining active jobs before process exit to prevent mid-delivery interruptions during deployments.
-
-4. **Circuit Breaker / Auto-Deactivation**: Auto-set `isActive: false` on endpoints after N consecutive failures to stop wasting retry cycles on permanently dead receivers.
-
-5. **Pagination & Virtual Lists**: Push filtering/aggregation to PostgreSQL queries and render delivery log tables with windowed virtual list components to handle large datasets without DOM bloat.
+| Layer             | Technology                                     | Version (from manifests)                                |
+| :---------------- | :--------------------------------------------- | :------------------------------------------------------ |
+| Backend Runtime   | Node.js, TypeScript, tsx                       | Node 20 Alpine, TypeScript `^6.0.3`, tsx `^4.22.4`      |
+| HTTP Framework    | Express                                        | `^5.2.1`                                                |
+| Database & ORM    | PostgreSQL, Prisma, `@prisma/adapter-pg`, `pg` | PostgreSQL `16-alpine`, Prisma `^7.8.0`, `pg` `^8.21.0` |
+| Queues & Cache    | BullMQ, IORedis, Redis                         | BullMQ `^5.79.1`, IORedis `^5.4.1`, Redis `8-alpine`    |
+| Validation & HTTP | Zod, Axios                                     | Zod `^4.4.3`, Axios `^1.18.1`                           |
+| Logging           | Pino, pino-http                                | Pino `^10.3.1`, pino-http `^11.0.0`                     |
+| Frontend          | React, Vite, TypeScript, Axios                 | React `^19.2.7`, Vite `^8.1.0`, TypeScript `~6.0.2`     |
+| Production Proxy  | Nginx                                          | `1.29-alpine`                                           |
