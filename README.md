@@ -33,7 +33,7 @@ Handling webhook dispatches inline inside HTTP request handlers slows down clien
 ### Prerequisites
 
 - Docker and Docker Compose (recommended for unified stack)
-- Node.js 20+, PostgreSQL 16, and Redis 8 (only needed for bare-metal execution)
+- Node.js 24 LTS+, PostgreSQL 16, and Redis 8 (only needed for bare-metal execution)
 
 ### Option 1: Docker Compose (Recommended)
 

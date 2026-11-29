@@ -27,13 +27,13 @@ AWS EC2 Host
 1. Launch an Ubuntu EC2 instance (such as `t3.micro`) with an SSH key pair.
 2. Configure inbound Security Group rules:
 
-| Port   | Protocol | Source                                                     | Purpose                                                                |
-| :----- | :------- | :--------------------------------------------------------- | :--------------------------------------------------------------------- |
-| `22`   | TCP      | Admin IP only                                              | SSH administration                                                     |
-| `80`   | TCP      | `0.0.0.0/0`                                                | Express API traffic (proxied from Vercel and external webhook senders) |
-| `6379` | TCP      | Trusted client IPs (or `0.0.0.0/0` with TLS + strong ACLs) | External TLS Redis (`rediss://`) connections                           |
+| Port   | Protocol | Source                  | Purpose                                                                |
+| :----- | :------- | :---------------------- | :--------------------------------------------------------------------- |
+| `22`   | TCP      | Admin IP only           | SSH administration                                                     |
+| `80`   | TCP      | `0.0.0.0/0`             | Express API traffic (proxied from Vercel and external webhook senders) |
+| `6379` | TCP      | Trusted source IPs only | External TLS Redis (`rediss://`) connections                           |
 
-Leave `5432` (PostgreSQL) closed; PostgreSQL is only attached to Hookfire's internal Docker network. Outbound rules should allow all traffic so `webhook-worker` can POST to target webhook URLs.
+Never expose port `6379` to `0.0.0.0/0`—restrict Security Group rules to specific trusted source IPs. Leave `5432` (PostgreSQL) closed; PostgreSQL is only attached to Hookfire's internal Docker network. Outbound rules should allow all traffic so `webhook-worker` can POST to target webhook URLs.
 
 ## 3. Host Preparation
 
@@ -152,6 +152,8 @@ Set production values:
    docker compose -f docker-compose.redis.yml exec redis redis-cli --user admin --no-auth-warning -a "<ADMIN_PW>" ACL LOAD
    ```
 
+   Never grant the `admin` account to external applications. Note that logical Redis databases (`/0`, `/1`, etc.) only organize key names—they are not independent security or resource boundaries. ACL key prefix rules (`~projectb:*`) provide access isolation, while the `256mb` memory budget (`maxmemory`) is shared across all connected apps.
+
 2. Copy `redis/certs/ca.crt` to the external project (or pass it via an environment variable) and connect over TLS to port `6379` on a separate logical database (such as `/1`):
 
    ```text
@@ -171,6 +173,7 @@ docker compose -f docker-compose.prod.yml logs -f
 curl -s http://localhost/health
 openssl s_client -connect localhost:6379 -CAfile redis/certs/ca.crt </dev/null
 docker compose -f docker-compose.redis.yml exec redis redis-cli --tls --cacert /etc/redis/certs/ca.crt -p 6380 --no-auth-warning -a "<HOOKFIRE_PW>" ping
+docker compose -f docker-compose.redis.yml exec redis redis-cli --user admin --no-auth-warning -a "<ADMIN_PW>" INFO memory
 ```
 
 To deploy backend updates:

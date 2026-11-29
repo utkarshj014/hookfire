@@ -21,7 +21,7 @@ Hookfire avoids this by splitting the system into three distinct stages:
 Hookfire divides state between PostgreSQL and Redis based on durability and access pattern:
 
 - **PostgreSQL (durable source of truth)**: Stores everything that must survive process or cache restarts—events, endpoint configurations, encrypted signing keys, delivery state, attempt logs, and receiver idempotency keys.
-- **Redis (ephemeral coordination plane)**: Powers BullMQ job queues, retry delay timers, sliding-window rate-limiter counters, and the demo visitor counter. Even if Redis is flushed or restarted in production, historical audit state remains intact in PostgreSQL.
+- **Redis (operational coordination plane)**: Powers BullMQ job queues, retry delay timers, sliding-window rate-limiter counters, and the demo visitor counter. In production (`docker-compose.redis.yml`), Redis keeps AOF persistence (`appendonly yes`, `appendfsync everysec`) on a persistent volume so pending BullMQ jobs survive container restarts instead of leaving `PENDING` deliveries orphaned in PostgreSQL.
 
 ## 2. System Topology
 
@@ -448,7 +448,7 @@ Four Compose definitions organize runtime environments: `docker-compose.dev.yml`
 
 | Layer             | Technology                                     | Version (from manifests)                                |
 | :---------------- | :--------------------------------------------- | :------------------------------------------------------ |
-| Backend Runtime   | Node.js, TypeScript, tsx                       | Node 20 Alpine, TypeScript `^6.0.3`, tsx `^4.22.4`      |
+| Backend Runtime   | Node.js, TypeScript, tsx                       | Node 24 LTS Alpine, TypeScript `^6.0.3`, tsx `^4.22.4`  |
 | HTTP Framework    | Express                                        | `^5.2.1`                                                |
 | Database & ORM    | PostgreSQL, Prisma, `@prisma/adapter-pg`, `pg` | PostgreSQL `16-alpine`, Prisma `^7.8.0`, `pg` `^8.21.0` |
 | Queues & Cache    | BullMQ, IORedis, Redis                         | BullMQ `^5.79.1`, IORedis `^5.4.1`, Redis `8-alpine`    |
