@@ -216,7 +216,7 @@ stateDiagram-v2
     FAILED --> PENDING : Operator triggers POST /dlq/:jobId/retry
 ```
 
-BullMQ schedules retries using `initialDelay * 2^(attemptsMade - 1)`. Standard events use a 1,000ms base delay (retrying after 1s, then 2s), while `demo.*` events use a 4,000ms base delay (4s, then 8s) so intermediate states remain visible in the UI. Both queues cap retained history (`1,000` completed jobs and `5,000` failed jobs) to bound Redis memory growth.
+BullMQ schedules retries using `initialDelay * 2^(attemptsMade - 1)`. Standard events use a 1,000 ms base delay (retrying after 1s, then 2s), while `demo.*` events use a 4,000 ms base delay (4s, then 8s) so intermediate states remain visible in the UI. Both queues retain up to 1,000 completed jobs and 5,000 failed jobs to bound Redis memory growth.
 
 ## 5. HTTP Request Pipeline and Traffic Protection
 
@@ -275,7 +275,7 @@ flowchart LR
 
 ### Frontend Control Loop (`dashboard/src`)
 
-The React 19 + Vite SPA (`dashboard/src/pages/Dashboard.tsx`) communicates with the API through a centralized Axios client (`dashboard/src/api/client.ts`) configured via `VITE_API_URL`. State is organized into three tabs without client-side URL routing:
+The React 19 + Vite SPA (`dashboard/src/pages/Dashboard.tsx`) communicates with the API through a centralized Axios client (`dashboard/src/api/client.ts`). In local development, `VITE_API_URL` targets the Express API directly; on Vercel, `VITE_API_URL` is left unset so requests are relative and same-origin, rewritten by `dashboard/vercel.ts` to `API_ORIGIN`. State is organized into three tabs without client-side URL routing:
 
 - **Deliveries tab**: Renders aggregate database metrics (`MetricCard`), live BullMQ `webhook-delivery` counts (`QueueObservability`), a server-paginated and status-filtered `DeliveryTable`, and a `DeliveryDetailModal` showing attempt timelines, errors, raw payload JSON, and a DLQ retry trigger for `FAILED` deliveries. Auto-refresh polls every 5 seconds normally and accelerates to 2 seconds while a demo run is active.
 - **Endpoints tab**: Manages endpoint registration, URL/subscription editing, active status toggles, secret rotation with one-time secret reveal (`SecretDisplayModal`), and guarded deletion when delivery history is empty.
@@ -286,13 +286,22 @@ The React 19 + Vite SPA (`dashboard/src/pages/Dashboard.tsx`) communicates with 
 To make queue backlogs, retries, and DLQ recovery immediately observable on a public instance, the demo system coordinates three pieces:
 
 1. **Shared run lock and reset**: `POST /demo/start` enforces a single concurrent simulation (`75s` dispatch window + `15s` buffer), clears all database tables, obliterates both BullMQ queues, and seeds four demo endpoints (`${APP_URL}/webhook-test?endpoint=a..d`) plus one standard endpoint.
-2. **Batched traffic**: `runOrchestrator` dispatches 150 `demo.*` events in 30 batches of 5 every 2.5 seconds while `useDemo.ts` tracks visitor identity (`hookfire:visitor_counter`) and synchronized countdown state.
-3. **Deterministic failure injection**: Inside `deliverWebhookJob`, `demo.*` events introduce a 900ms delay (keeping jobs visible in the `active` queue state) and predictable failures—`demo.payment.succeeded` fails attempt 1, `demo.invoice.failed` fails attempts 1–2, and `demo.refund.processed` exhausts all 3 attempts into the DLQ, then succeeds on endpoints `a`/`c` and stays failing on `b`/`d` when manually retried.
+2. **Batched traffic**: `runOrchestrator` dispatches 150 `demo.*` events in 30 batches of 5 every 2.5 seconds while `useDemo.ts` tracks visitor identity (`hookfire:visitor_counter` in Redis, cached per browser in `localStorage` under `hookfire_visitor_id`) and synchronized countdown state.
+3. **Deterministic failure injection**: Inside `deliverWebhookJob`, `demo.*` events introduce a 900ms delay (keeping jobs visible in the `active` queue state) and predictable failures—`demo.payment.succeeded` fails attempt 1, `demo.invoice.failed` fails attempts 1–2, and `demo.refund.processed` (subscribed by endpoints `a`, `b`, and `d`) exhausts all 3 attempts into the DLQ, then succeeds on endpoint `a` and stays failing on `b`/`d` when manually retried.
 
 ## 8. Codebase Organization
 
 ```text
 hookfire/
+├── .env.example
+├── docker-compose.dev.yml     # Local dev stack (Postgres, Redis, API, workers, dashboard)
+├── docker-compose.infra.yml   # Local Redis only for bare-metal development
+├── docker-compose.redis.yml   # Standalone production Redis 8 with TLS and ACLs
+├── docker-compose.prod.yml    # Production backend stack (Postgres, migrate, API, workers)
+├── redis/
+│   ├── gen-certs.sh           # Self-signed CA & server cert generator for Redis TLS
+│   ├── redis.conf             # Redis 8 config (AOF, noeviction, dual plaintext/TLS ports)
+│   └── users.acl.example      # ACL template for admin, Hookfire, and external apps
 ├── api/
 │   ├── prisma/                # Prisma 7 schema and SQL migrations
 │   └── src/
@@ -417,10 +426,15 @@ Hookfire validates configuration at startup using Zod (`api/src/config/env.ts`) 
 | `APP_URL`            | API           | Yes      | —             | Base URL used for seeded demo receiver endpoints                                                    |
 | `PORT`               | API           | No       | `3000`        | Express server port                                                                                 |
 | `NODE_ENV`           | API / Workers | No       | `development` | `development`, `production`, or `test`                                                              |
-| `LOG_LEVEL`          | API / Workers | No       | `info`        | Minimum Pino log level (`api/src/lib/logger.ts`)                                                    |
+| `LOG_LEVEL`          | API / Workers | No       | `info`        | Minimum Pino log level (`api/src/lib/logger.ts`, read outside Zod schema)                           |
 | `VITE_API_URL`       | Dashboard     | Dev only | —             | API base URL compiled into the Vite bundle; omitted on Vercel when `vercel.ts` rewrites same-origin |
 
-Four Compose definitions organize runtime environments: `docker-compose.dev.yml` (hot-reload local containers), `docker-compose.infra.yml` (Redis only for bare-metal runs), `docker-compose.redis.yml` (standalone multi-project Redis 8 with AOF persistence, ACLs, and TLS on host port 6379), and `docker-compose.prod.yml` (production PostgreSQL, Express API exposed on host port 80, workers sharing the non-root `runtime` image and connecting to Redis over `shared-infra`, plus a dedicated `migrator` target for `prisma migrate deploy`). In production, the React SPA deploys to Vercel (`dashboard/vercel.ts`) and rewrites API routes to `API_ORIGIN`.
+Four Compose files organize runtime environments across local and EC2 deployments (see [README.md](README.md) for dev commands and [DEPLOYMENT.md](DEPLOYMENT.md) for production setup):
+
+- `docker-compose.dev.yml`: Local development stack running `tsx watch` and the Vite dev server.
+- `docker-compose.infra.yml`: Local Redis container for bare-metal development.
+- `docker-compose.redis.yml`: Standalone Redis 8 with AOF persistence, ACLs, and TLS mapped from container port 6380 to host port 6379.
+- `docker-compose.prod.yml`: Production PostgreSQL, Express API exposed on EC2 port 80, shared non-root `runtime` workers on `shared-infra`, and a dedicated `migrator` target for `prisma migrate deploy`.
 
 ## 11. Architectural Trade-offs and Evolution
 

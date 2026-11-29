@@ -33,10 +33,10 @@ Verification checklist of implemented capabilities and engineering concepts in t
 
 - [x] Redis-backed BullMQ queues (`fanout-webhook`, `webhook-delivery`)
 - [x] Job ID deduplication (`eventId` for fan-out, `deliveryId` for delivery)
-- [x] Job retention caps (`1,000` completed, `5,000` failed)
+- [x] Job retention caps (1,000 completed, 5,000 failed)
 - [x] Parallel per-endpoint fan-out isolation (`Promise.allSettled`) with internal enqueue retries (`retryWithBackoff`)
 - [x] Concurrent webhook delivery worker (`concurrency: 10`) with 10-second HTTP dispatch timeout
-- [x] Exponential backoff retries (`3` attempts; `1,000ms` base in standard mode, `4,000ms` base in demo mode)
+- [x] Exponential backoff retries (3 attempts; 1,000 ms base in standard mode, 4,000 ms base in demo mode)
 - [x] Permanent failure classification via `UnrecoverableError` and exhausted retry handling
 - [x] Dead-letter queue inspection (`GET /dlq`) and manual job retry (`POST /dlq/:jobId/retry`)
 - [x] Delivery-level idempotency in `/webhook-test` via `ProcessedWebhook` unique constraint (`P2002` handling)

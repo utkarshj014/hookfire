@@ -2,7 +2,7 @@
 
 Hookfire is a decoupled, event-driven webhook delivery engine designed for low-latency event ingestion and reliable asynchronous background delivery.
 
-Live Demo: [https://tinyurl.com/hookfire](https://tinyurl.com/hookfire)
+Live Demo: [https://hookfire.vercel.app](https://hookfire.vercel.app)
 
 ## Overview
 
@@ -108,14 +108,14 @@ Once running, the React dashboard is available at `http://localhost:5173` and th
 
 ## Service Ports
 
-| Service         | Development Port | Production Port   | Access Scope                                                        |
-| :-------------- | :--------------- | :---------------- | :------------------------------------------------------------------ |
-| React Dashboard | `5173:5173`      | Vercel (`HTTPS`)  | Hosted on Vercel; proxies API paths via `vercel.ts`                 |
-| Express API     | `3000:3000`      | `80:3000` (EC2)   | Publicly reachable on EC2 port 80                                   |
-| Fan-Out Worker  | None             | None              | Background worker (internal + `shared-infra`)                       |
-| Webhook Worker  | None             | None              | Background worker (internal + `shared-infra`)                       |
-| PostgreSQL      | `5432:5432`      | Internal (`5432`) | Hookfire internal Docker network                                    |
-| Redis           | `6379:6379`      | `6379:6380` (TLS) | Plain `6379` on `shared-infra`; TLS `6380` published on host `6379` |
+| Service         | Development Port | Production Port  | Access Scope                                                      |
+| :-------------- | :--------------- | :--------------- | :---------------------------------------------------------------- |
+| React Dashboard | 5173             | Vercel (HTTPS)   | Hosted on Vercel; proxies API routes via `dashboard/vercel.ts`    |
+| Express API     | 3000             | 80 (EC2 -> 3000) | Publicly reachable on EC2 port 80                                 |
+| Fan-Out Worker  | None             | None             | Background worker (`default` + `shared-infra` networks)           |
+| Webhook Worker  | None             | None             | Background worker (`default` + `shared-infra` networks)           |
+| PostgreSQL      | 5432             | Internal (5432)  | Internal Hookfire Docker network only                             |
+| Redis           | 6379             | 6379 -> 6380 TLS | Plain 6379 on `shared-infra`; TLS 6380 published on EC2 host 6379 |
 
 ## Dashboard Showcase
 

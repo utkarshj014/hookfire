@@ -35,6 +35,9 @@ dist-ssr
 # Agents
 agents/
 
+# Private learning playbooks and guides
+playbooks/
+
 # Standalone Redis runtime secrets and TLS certificates
 redis/users.acl
 redis/certs/

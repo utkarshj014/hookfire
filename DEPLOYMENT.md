@@ -33,21 +33,22 @@ AWS EC2 Host
 | `80`   | TCP      | `0.0.0.0/0`             | Express API traffic (proxied from Vercel and external webhook senders) |
 | `6379` | TCP      | Trusted source IPs only | External TLS Redis (`rediss://`) connections                           |
 
-Never expose port `6379` to `0.0.0.0/0`—restrict Security Group rules to specific trusted source IPs. Leave `5432` (PostgreSQL) closed; PostgreSQL is only attached to Hookfire's internal Docker network. Outbound rules should allow all traffic so `webhook-worker` can POST to target webhook URLs.
+Never expose port 6379 to `0.0.0.0/0`. Restrict Security Group rules to specific trusted source IPs. Leave port 5432 (PostgreSQL) closed, as PostgreSQL stays isolated on Hookfire's internal Docker network. Outbound rules should allow all traffic so `webhook-worker` can send HTTP POST requests to target webhook URLs.
 
 ## 3. Host Preparation
 
-Update packages and install Git, Docker Engine, the Docker Compose plugin, and OpenSSL:
+Update packages and install Git and OpenSSL. If Docker and the Compose plugin are not already installed on the host, install Docker Engine and `docker-compose-v2`. Skip `docker-compose-v2` if `docker compose version` already succeeds via `docker-compose-plugin`, because both packages write `/usr/libexec/docker/cli-plugins/docker-compose`:
 
 ```bash
 sudo apt update && sudo apt upgrade -y
-sudo apt install -y git openssl docker.io docker-compose-v2
+sudo apt install -y git openssl
+docker compose version || sudo apt install -y docker.io docker-compose-v2
 sudo usermod -aG docker ubuntu
 ```
 
 Log out and reconnect via SSH so Docker group membership applies.
 
-On a 1 GB `t3.micro`, add a 2 GB swap file so PostgreSQL, Redis, and Node builds have memory headroom:
+On a 1 GB `t3.micro` host, add a 2 GB swap file so PostgreSQL, Redis, and Node builds have memory headroom:
 
 ```bash
 sudo fallocate -l 2G /swapfile
@@ -66,27 +67,29 @@ cd hookfire
 
 ## 4. Configure Standalone Redis with Free TLS
 
-1. Generate the free self-signed CA and Redis server certificate (pass your EC2 public IP or domain so it is included in the certificate SANs):
+1. Generate the free self-signed CA and Redis server certificate using `sudo`, passing your EC2 public IP or domain so it is added to the certificate SANs. Running as root sets `redis.key` ownership to UID `999` with `600` permissions automatically:
 
    ```bash
    chmod +x redis/gen-certs.sh
-   ./redis/gen-certs.sh <EC2_PUBLIC_IP_OR_DOMAIN>
+   sudo ./redis/gen-certs.sh <EC2_PUBLIC_IP_OR_DOMAIN>
    ```
 
    This writes `ca.crt`, `ca.key`, `redis.crt`, and `redis.key` into `redis/certs/` (gitignored).
 
-2. Create the Redis ACL file from the template and replace placeholder passwords:
+2. Create the Redis ACL file from the template, replace placeholder passwords, and restrict file ownership and permissions for UID `999` (`redis`):
 
    ```bash
    cp redis/users.acl.example redis/users.acl
    nano redis/users.acl
+   sudo chown 999:999 redis/users.acl
+   sudo chmod 600 redis/users.acl
    ```
 
-   Keep `+info` on application users (`+@all -@dangerous +info`) because BullMQ executes `INFO` at startup to verify Redis version compatibility.
+   Keep `+info` on application users (`+@all -@dangerous +info`) because BullMQ executes `INFO` at startup to check Redis version compatibility.
 
-3. Note on TLS ports in `redis/redis.conf` and `docker-compose.redis.yml`:
-   - Container port `6379` is not published to the EC2 host; only Hookfire containers on the local `shared-infra` Docker network reach it.
-   - Host port `6379` maps to container TLS port `6380` (`tls-auth-clients no`), forcing all external connections onto encrypted TLS (`rediss://`) while authenticating via Redis ACLs.
+3. Note on ports in `redis/redis.conf` and `docker-compose.redis.yml`:
+   - Container port 6379 is not published to the EC2 host; only Hookfire containers on `shared-infra` reach it.
+   - Host port 6379 maps to container TLS port 6380 (`tls-auth-clients no`), requiring encrypted TLS (`rediss://`) and ACL authentication for external clients.
 
 ## 5. Configure Root Environment (`.env`)
 
@@ -100,7 +103,7 @@ nano .env
 Set production values:
 
 - `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`: PostgreSQL credentials and database name (`hookfire`).
-- `REDIS_HOST=redis`, `REDIS_PORT=6379`, `REDIS_USERNAME=` (blank for `default`), `REDIS_TLS=false`: Connects Hookfire internally to the standalone Redis container over `shared-infra`.
+- `REDIS_HOST=redis`, `REDIS_PORT=6379`, `REDIS_USERNAME=` (blank for `default`), `REDIS_TLS=false`, `REDIS_CA_CERT_PATH=` (blank): Connects Hookfire internally to the standalone Redis container over `shared-infra`.
 - `REDIS_PASSWORD`: Must match the `default` user password in `redis/users.acl`.
 - `ENCRYPTION_KEY`: Exactly 32 characters for AES-256-GCM secret encryption.
 - `WEBHOOK_SECRET`: Fallback HMAC secret for `/webhook-test`.
@@ -124,11 +127,13 @@ Set production values:
    docker compose -f docker-compose.prod.yml up -d postgres
    ```
 
-3. Apply Prisma database migrations via the dedicated `migrate` service (never use `db push` in production):
+3. Apply Prisma database migrations via the dedicated `migrate` service instead of `db push`:
 
    ```bash
    docker compose -f docker-compose.prod.yml run --rm migrate
    ```
+
+   If reusing an existing `postgres_data_prod` volume initialized with an older password (`P1000` authentication error), keep the original password or reset the volume before migrating (`docker compose -f docker-compose.prod.yml down -v` followed by `up -d postgres`).
 
 4. Start the API and both background workers:
 
@@ -136,13 +141,15 @@ Set production values:
    docker compose -f docker-compose.prod.yml up -d
    ```
 
+   Compose may log a harmless `Found orphan containers (hookfire-shared-redis)` warning because both Compose files run in the same directory. Do not pass `--remove-orphans`, as that would delete the standalone Redis container.
+
 ## 7. Deploy the Frontend on Vercel
 
-1. Import the repository in Vercel and set the **Root Directory** to `dashboard`.
-2. Leave `VITE_API_URL` unset so `dashboard/src/api/client.ts` issues relative same-origin requests.
-3. Add a Vercel Environment Variable named `API_ORIGIN` pointing to `http://<EC2_PUBLIC_IP>` (no trailing slash).
-4. `dashboard/vercel.ts` reads `API_ORIGIN` at build time and configures Vercel `rewrites` to proxy `/events`, `/deliveries`, `/metrics`, `/dlq`, `/endpoints`, `/demo`, and `/webhook-test` to `API_ORIGIN`, serve static Vite assets automatically, and fall back to `/index.html`.
-5. Deploy, then add the resulting `https://<project>.vercel.app` URL to `ALLOWED_ORIGINS` in the EC2 `.env` and restart the API container (`docker compose -f docker-compose.prod.yml up -d api`).
+1. Import the repository in Vercel and set the Root Directory to `dashboard`.
+2. Leave `VITE_API_URL` unset so `dashboard/src/api/client.ts` sends relative same-origin requests.
+3. Add a Vercel environment variable named `API_ORIGIN` pointing to `http://<EC2_PUBLIC_IP>` with no trailing slash. `dashboard/vercel.ts` fails the build on Vercel (`VERCEL=1`) if `API_ORIGIN` is missing.
+4. At build time, `dashboard/vercel.ts` configures Vercel rewrites for `/events`, `/deliveries`, `/metrics`, `/dlq`, `/endpoints`, `/demo`, and `/webhook-test` to `API_ORIGIN`, serves Vite assets, and falls back to `/index.html`.
+5. Deploy, then add the resulting `https://<project>.vercel.app` URL to `ALLOWED_ORIGINS` in the EC2 `.env` and recreate the API container (`docker compose -f docker-compose.prod.yml up -d api`).
 
 ## 8. Connecting External Projects to Shared Redis
 
