@@ -420,7 +420,7 @@ Hookfire validates configuration at startup using Zod (`api/src/config/env.ts`) 
 | `LOG_LEVEL`          | API / Workers | No       | `info`        | Minimum Pino log level (`api/src/lib/logger.ts`)                                                    |
 | `VITE_API_URL`       | Dashboard     | Dev only | —             | API base URL compiled into the Vite bundle; omitted on Vercel when `vercel.ts` rewrites same-origin |
 
-Four Compose definitions organize runtime environments: `docker-compose.dev.yml` (hot-reload local containers), `docker-compose.infra.yml` (Redis only for bare-metal runs), `docker-compose.redis.yml` (standalone multi-project Redis 8 with AOF persistence, ACLs, and TLS on host port 6379), and `docker-compose.prod.yml` (production PostgreSQL, Express API exposed on host port 80, and workers sharing the compiled API image and connecting to Redis over the `shared-infra` Docker network). In production, the React SPA deploys to Vercel (`dashboard/vercel.ts`) and rewrites API routes to `API_ORIGIN`.
+Four Compose definitions organize runtime environments: `docker-compose.dev.yml` (hot-reload local containers), `docker-compose.infra.yml` (Redis only for bare-metal runs), `docker-compose.redis.yml` (standalone multi-project Redis 8 with AOF persistence, ACLs, and TLS on host port 6379), and `docker-compose.prod.yml` (production PostgreSQL, Express API exposed on host port 80, workers sharing the non-root `runtime` image and connecting to Redis over `shared-infra`, plus a dedicated `migrator` target for `prisma migrate deploy`). In production, the React SPA deploys to Vercel (`dashboard/vercel.ts`) and rewrites API routes to `API_ORIGIN`.
 
 ## 11. Architectural Trade-offs and Evolution
 

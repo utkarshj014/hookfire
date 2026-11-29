@@ -1,3 +1,33 @@
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "2"
+
+x-api-env: &api-env
+  DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-hookfire}?schema=public
+  REDIS_HOST: ${REDIS_HOST:-redis}
+  REDIS_PORT: ${REDIS_PORT:-6379}
+  REDIS_USERNAME: ${REDIS_USERNAME:-}
+  REDIS_PASSWORD: ${REDIS_PASSWORD}
+  REDIS_TLS: ${REDIS_TLS:-false}
+  REDIS_CA_CERT_PATH: ${REDIS_CA_CERT_PATH:-}
+  ENCRYPTION_KEY: ${ENCRYPTION_KEY}
+  WEBHOOK_SECRET: ${WEBHOOK_SECRET}
+  NODE_ENV: production
+  ALLOWED_ORIGINS: ${ALLOWED_ORIGINS}
+  APP_URL: ${APP_URL:-http://api:3000}
+
+x-api-runtime: &api-runtime
+  restart: always
+  depends_on:
+    postgres:
+      condition: service_healthy
+  networks:
+    - default
+    - shared-infra
+  logging: *default-logging
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -9,11 +39,7 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-hookfire}
     volumes:
       - postgres_data_prod:/var/lib/postgresql/data
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "2"
+    logging: *default-logging
     healthcheck:
       test:
         [
@@ -24,40 +50,35 @@ services:
       timeout: 5s
       retries: 5
 
-  api:
+  migrate:
     build:
       context: ./api
       dockerfile: Dockerfile.prod
-    image: hookfire-api-prodimage
-    container_name: hookfire-api-prod
-    restart: always
-    ports:
-      - "80:3000"
+      target: migrator
+    image: hookfire-migrator-prodimage
+    container_name: hookfire-migrator-prod
+    profiles: ["migrate"]
+    restart: "no"
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-hookfire}?schema=public
-      REDIS_HOST: ${REDIS_HOST:-redis}
-      REDIS_PORT: ${REDIS_PORT:-6379}
-      REDIS_USERNAME: ${REDIS_USERNAME:-}
-      REDIS_PASSWORD: ${REDIS_PASSWORD}
-      REDIS_TLS: ${REDIS_TLS:-false}
-      REDIS_CA_CERT_PATH: ${REDIS_CA_CERT_PATH:-}
-      ENCRYPTION_KEY: ${ENCRYPTION_KEY}
-      WEBHOOK_SECRET: ${WEBHOOK_SECRET}
-      PORT: 3000
-      NODE_ENV: production
-      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS}
-      APP_URL: ${APP_URL:-http://api:3000}
     depends_on:
       postgres:
         condition: service_healthy
-    networks:
-      - default
-      - shared-infra
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "2"
+    logging: *default-logging
+
+  api:
+    <<: *api-runtime
+    build:
+      context: ./api
+      dockerfile: Dockerfile.prod
+      target: runtime
+    image: hookfire-api-prodimage
+    container_name: hookfire-api-prod
+    ports:
+      - "80:3000"
+    environment:
+      <<: *api-env
+      PORT: 3000
     healthcheck:
       test:
         [
@@ -74,64 +95,18 @@ services:
       start_period: 10s
 
   fanout-worker:
+    <<: *api-runtime
     image: hookfire-api-prodimage
     container_name: hookfire-fanout-worker-prod
-    restart: always
-    command: npm run start:fanout-worker
-    environment:
-      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-hookfire}?schema=public
-      REDIS_HOST: ${REDIS_HOST:-redis}
-      REDIS_PORT: ${REDIS_PORT:-6379}
-      REDIS_USERNAME: ${REDIS_USERNAME:-}
-      REDIS_PASSWORD: ${REDIS_PASSWORD}
-      REDIS_TLS: ${REDIS_TLS:-false}
-      REDIS_CA_CERT_PATH: ${REDIS_CA_CERT_PATH:-}
-      ENCRYPTION_KEY: ${ENCRYPTION_KEY}
-      WEBHOOK_SECRET: ${WEBHOOK_SECRET}
-      NODE_ENV: production
-      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS}
-      APP_URL: ${APP_URL:-http://api:3000}
-    depends_on:
-      postgres:
-        condition: service_healthy
-    networks:
-      - default
-      - shared-infra
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "2"
+    command: ["node", "dist/fanout-worker.entry.js"]
+    environment: *api-env
 
   webhook-worker:
+    <<: *api-runtime
     image: hookfire-api-prodimage
     container_name: hookfire-webhook-worker-prod
-    restart: always
-    command: npm run start:webhook-worker
-    environment:
-      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-hookfire}?schema=public
-      REDIS_HOST: ${REDIS_HOST:-redis}
-      REDIS_PORT: ${REDIS_PORT:-6379}
-      REDIS_USERNAME: ${REDIS_USERNAME:-}
-      REDIS_PASSWORD: ${REDIS_PASSWORD}
-      REDIS_TLS: ${REDIS_TLS:-false}
-      REDIS_CA_CERT_PATH: ${REDIS_CA_CERT_PATH:-}
-      ENCRYPTION_KEY: ${ENCRYPTION_KEY}
-      WEBHOOK_SECRET: ${WEBHOOK_SECRET}
-      NODE_ENV: production
-      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS}
-      APP_URL: ${APP_URL:-http://api:3000}
-    depends_on:
-      postgres:
-        condition: service_healthy
-    networks:
-      - default
-      - shared-infra
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "2"
+    command: ["node", "dist/webhook-worker.entry.js"]
+    environment: *api-env
 
 volumes:
   postgres_data_prod:

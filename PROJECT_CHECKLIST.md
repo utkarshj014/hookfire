@@ -68,7 +68,7 @@ Verification checklist of implemented capabilities and engineering concepts in t
 ## Containerization and Deployment
 
 - [x] Separate development (`docker-compose.dev.yml`), infrastructure (`docker-compose.infra.yml`), standalone Redis (`docker-compose.redis.yml`), and production (`docker-compose.prod.yml`) Compose configs
-- [x] Multi-stage production Dockerfile for `api` (shared with workers)
+- [x] Multi-stage production Dockerfile for `api` with non-root `USER node` (`runtime` shared with workers, plus dedicated `migrator` target for `prisma migrate deploy`)
 - [x] Vercel SPA deployment config (`dashboard/vercel.ts`) with same-origin `API_ORIGIN` rewrites
 - [x] Internal-only PostgreSQL networking in production
 - [x] Standalone shared Redis with `noeviction` memory policy, AOF persistence (`appendfsync everysec`), Redis ACL template (`redis/users.acl.example`), and free self-signed TLS (`redis/gen-certs.sh`, `REDIS_TLS`, `REDIS_CA_CERT_PATH`)

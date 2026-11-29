@@ -10,7 +10,7 @@ Browser
    ▼ HTTPS
 Vercel (React SPA + dashboard/vercel.ts rewrites)
    │
-   ▼ HTTP ($API_ORIGIN)
+   ▼ HTTP (API_ORIGIN)
 AWS EC2 Host
    ├── api (Host Port 80 -> Container Port 3000)
    │      ├── postgres (Internal Hookfire network)
@@ -117,17 +117,17 @@ Set production values:
    docker compose -f docker-compose.redis.yml up -d
    ```
 
-2. Build Hookfire backend images and start PostgreSQL:
+2. Build Hookfire backend images (including the dedicated `migrator` target) and start PostgreSQL:
 
    ```bash
-   docker compose -f docker-compose.prod.yml build --no-cache
+   docker compose -f docker-compose.prod.yml --profile migrate build --no-cache
    docker compose -f docker-compose.prod.yml up -d postgres
    ```
 
-3. Apply Prisma database migrations (never use `db push` in production):
+3. Apply Prisma database migrations via the dedicated `migrate` service (never use `db push` in production):
 
    ```bash
-   docker compose -f docker-compose.prod.yml run --rm api npx prisma migrate deploy
+   docker compose -f docker-compose.prod.yml run --rm migrate
    ```
 
 4. Start the API and both background workers:
@@ -141,7 +141,7 @@ Set production values:
 1. Import the repository in Vercel and set the **Root Directory** to `dashboard`.
 2. Leave `VITE_API_URL` unset so `dashboard/src/api/client.ts` issues relative same-origin requests.
 3. Add a Vercel Environment Variable named `API_ORIGIN` pointing to `http://<EC2_PUBLIC_IP>` (no trailing slash).
-4. `dashboard/vercel.ts` reads `API_ORIGIN` at build time and configures Vercel `rewrites` to proxy `/events`, `/deliveries`, `/metrics`, `/dlq`, `/endpoints`, `/demo`, and `/webhook-test` to `$API_ORIGIN`, serve static Vite assets automatically, and fall back to `/index.html`.
+4. `dashboard/vercel.ts` reads `API_ORIGIN` at build time and configures Vercel `rewrites` to proxy `/events`, `/deliveries`, `/metrics`, `/dlq`, `/endpoints`, `/demo`, and `/webhook-test` to `API_ORIGIN`, serve static Vite assets automatically, and fall back to `/index.html`.
 5. Deploy, then add the resulting `https://<project>.vercel.app` URL to `ALLOWED_ORIGINS` in the EC2 `.env` and restart the API container (`docker compose -f docker-compose.prod.yml up -d api`).
 
 ## 8. Connecting External Projects to Shared Redis
@@ -181,9 +181,9 @@ To deploy backend updates:
 ```bash
 git pull
 docker compose -f docker-compose.prod.yml down
-docker compose -f docker-compose.prod.yml build --no-cache
+docker compose -f docker-compose.prod.yml --profile migrate build --no-cache
 docker compose -f docker-compose.prod.yml up -d postgres
-docker compose -f docker-compose.prod.yml run --rm api npx prisma migrate deploy
+docker compose -f docker-compose.prod.yml run --rm migrate
 docker compose -f docker-compose.prod.yml up -d
 ```
 

@@ -1,5 +1,5 @@
-# ---------- Builder ----------
-FROM node:24-alpine AS builder
+# ---------- Dependencies ----------
+FROM node:24-alpine AS deps
 
 WORKDIR /app
 
@@ -9,27 +9,49 @@ RUN npm ci
 COPY prisma ./prisma
 RUN npx prisma generate
 
+
+# ---------- Builder ----------
+FROM deps AS builder
+
 COPY . .
 
 RUN npm run build
-
-# Remove dev dependencies
 RUN npm prune --omit=dev
 
 
-# ---------- Runtime ----------
-FROM node:24-alpine
+# ---------- Migrator ----------
+FROM node:24-alpine AS migrator
 
 WORKDIR /app
 
 ENV NODE_ENV=production
 
-COPY --from=builder /app/node_modules ./node_modules
-COPY --from=builder /app/dist ./dist
-COPY --from=builder /app/prisma ./prisma
-COPY --from=builder /app/prisma.config.js ./
-COPY package*.json ./
+RUN chown node:node /app
+COPY --from=deps --chown=node:node /app/node_modules ./node_modules
+COPY --chown=node:node prisma ./prisma
+COPY --chown=node:node prisma.config.js package*.json ./
+
+USER node
+
+CMD ["./node_modules/.bin/prisma", "migrate", "deploy"]
+
+
+# ---------- Runtime ----------
+FROM node:24-alpine AS runtime
+
+WORKDIR /app
+
+ENV NODE_ENV=production
+
+RUN chown node:node /app
+COPY --from=builder --chown=node:node /app/node_modules ./node_modules
+COPY --from=builder --chown=node:node /app/dist ./dist
+COPY --from=builder --chown=node:node /app/prisma ./prisma
+COPY --from=builder --chown=node:node /app/prisma.config.js ./
+COPY --from=builder --chown=node:node /app/package*.json ./
+
+USER node
 
 EXPOSE 3000
 
-CMD ["npm", "run", "start"]
+CMD ["node", "dist/index.js"]

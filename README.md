@@ -49,10 +49,10 @@ Handling webhook dispatches inline inside HTTP request handlers slows down clien
    docker compose -f docker-compose.dev.yml up -d --build
    ```
 
-3. Push the Prisma schema to PostgreSQL:
+3. Run Prisma database migrations to initialize PostgreSQL:
 
    ```bash
-   docker compose -f docker-compose.dev.yml exec api npx prisma db push
+   docker compose -f docker-compose.dev.yml exec api npx prisma migrate dev
    ```
 
 4. View logs or stop the stack when finished:
@@ -81,12 +81,12 @@ Once running, the React dashboard is available at `http://localhost:5173` and th
 
    Update `DATABASE_URL` and `REDIS_HOST` in `api/.env` to match your local PostgreSQL and Redis instances.
 
-3. Install backend dependencies, push the schema, and generate the Prisma client:
+3. Install backend dependencies, apply migrations, and generate the Prisma client:
 
    ```bash
    cd api
    npm install
-   npx prisma db push
+   npx prisma migrate dev
    npx prisma generate
    ```
 
