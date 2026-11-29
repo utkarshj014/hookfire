@@ -5,7 +5,11 @@ import { env } from "../config/env.js";
 import { prisma } from "../lib/prisma.js";
 import { webhookQueue } from "../queues/webhook.queue.js";
 import { fanoutQueue } from "../queues/fanout.queue.js";
-import { readLimiter, writeLimiter, strictOperationLimiter } from "../middlewares/rate-limit.middleware.js";
+import {
+  readLimiter,
+  writeLimiter,
+  strictOperationLimiter,
+} from "../middlewares/rate-limit.middleware.js";
 import { redis } from "../lib/redis.js";
 
 const router = Router();
@@ -82,8 +86,13 @@ const PAYLOADS: Record<string, any> = {
 
 async function ensureDemoEndpointsExist() {
   for (const ep of [...DEMO_ENDPOINTS, STANDARD_ENDPOINT]) {
-    await prisma.webhookEndpoint.deleteMany({ where: { url: ep.url } });
-    await createWebhookEndpoint(ep.url, ep.secret, ep.subscriptions);
+    const existing = await prisma.webhookEndpoint.findUnique({
+      where: { url: ep.url },
+      select: { id: true },
+    });
+    if (!existing) {
+      await createWebhookEndpoint(ep.url, ep.secret, ep.subscriptions);
+    }
   }
 }
 
@@ -113,58 +122,62 @@ async function getNextVisitorId(): Promise<number> {
   }
 }
 
-router.post("/start", strictOperationLimiter, async (req, res, next): Promise<any> => {
-  try {
-    const demoState = {
-      isDemoRunning: true,
-      startedAt: demoStartedAt,
-      startedBy: demoStartedBy,
-      durationSeconds: DEMO_DURATION_SECONDS,
-      bufferSeconds: BUFFER_SECONDS,
-    };
-
-    if (isDemoRunning) {
-      return res.status(400).json({
-        success: false,
-        message: "A demo scenario is already running.",
-        data: demoState,
-      });
-    }
-
-    const visitorId = req.body.visitorId || "Visitor #Unknown";
-    isDemoRunning = true;
-    demoStartedAt = new Date();
-    demoStartedBy = visitorId;
-
-    await resetDemoData();
-
-    runOrchestrator().catch((err) =>
-      console.error("Error running demo orchestrator:", err),
-    );
-
-    setTimeout(
-      () => {
-        isDemoRunning = false;
-        demoStartedAt = null;
-        demoStartedBy = null;
-      },
-      (DEMO_DURATION_SECONDS + BUFFER_SECONDS) * 1000,
-    );
-
-    return res.status(200).json({
-      success: true,
-      message:
-        "Demo scenario started successfully. Switch to the Deliveries tab to observe updates.",
-      data: {
-        ...demoState,
+router.post(
+  "/start",
+  strictOperationLimiter,
+  async (req, res, next): Promise<any> => {
+    try {
+      const demoState = {
+        isDemoRunning: true,
         startedAt: demoStartedAt,
         startedBy: demoStartedBy,
-      },
-    });
-  } catch (error) {
-    next(error);
-  }
-});
+        durationSeconds: DEMO_DURATION_SECONDS,
+        bufferSeconds: BUFFER_SECONDS,
+      };
+
+      if (isDemoRunning) {
+        return res.status(400).json({
+          success: false,
+          message: "A demo scenario is already running.",
+          data: demoState,
+        });
+      }
+
+      const visitorId = req.body.visitorId || "Visitor #Unknown";
+      isDemoRunning = true;
+      demoStartedAt = new Date();
+      demoStartedBy = visitorId;
+
+      await resetDemoData();
+
+      runOrchestrator().catch((err) =>
+        console.error("Error running demo orchestrator:", err),
+      );
+
+      setTimeout(
+        () => {
+          isDemoRunning = false;
+          demoStartedAt = null;
+          demoStartedBy = null;
+        },
+        (DEMO_DURATION_SECONDS + BUFFER_SECONDS) * 1000,
+      );
+
+      return res.status(200).json({
+        success: true,
+        message:
+          "Demo scenario started successfully. Switch to the Deliveries tab to observe updates.",
+        data: {
+          ...demoState,
+          startedAt: demoStartedAt,
+          startedBy: demoStartedBy,
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
 
 router.get("/status", readLimiter, async (req, res): Promise<any> => {
   return res.status(200).json({
