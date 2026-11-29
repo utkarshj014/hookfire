@@ -67,11 +67,11 @@ Verification checklist of implemented capabilities and engineering concepts in t
 
 ## Containerization and Deployment
 
-- [x] Separate development (`docker-compose.dev.yml`), infrastructure (`docker-compose.infra.yml`), and production (`docker-compose.prod.yml`) Compose configs
-- [x] Multi-stage production Dockerfiles for `api` (shared with workers) and `dashboard` (`nginx:1.29-alpine`)
-- [x] Nginx SPA serving and reverse proxy with HTTP/1.1 keep-alive
-- [x] Internal-only PostgreSQL and Redis networking in production
-- [x] Ephemeral in-memory Redis configuration in production (`--save "" --appendonly no`)
+- [x] Separate development (`docker-compose.dev.yml`), infrastructure (`docker-compose.infra.yml`), standalone Redis (`docker-compose.redis.yml`), and production (`docker-compose.prod.yml`) Compose configs
+- [x] Multi-stage production Dockerfile for `api` (shared with workers)
+- [x] Vercel SPA deployment config (`dashboard/vercel.ts`) with same-origin `API_ORIGIN` rewrites
+- [x] Internal-only PostgreSQL networking in production
+- [x] Standalone shared Redis with `noeviction` memory policy, AOF persistence (`appendfsync everysec`), Redis ACL template (`redis/users.acl.example`), and free self-signed TLS (`redis/gen-certs.sh`, `REDIS_TLS`, `REDIS_CA_CERT_PATH`)
 - [x] Container health checks, restart policies, and Docker `json-file` log rotation
 
 ## Concepts Demonstrated
@@ -82,4 +82,4 @@ Verification checklist of implemented capabilities and engineering concepts in t
 - [x] Webhook authentication with HMAC-SHA256, replay protection, timing-safe comparison, and zero-downtime secret rotation
 - [x] Secret encryption at rest using AES-256-GCM
 - [x] Sliding-window distributed rate limiting in Redis
-- [x] Multi-container Docker Compose orchestration and Nginx reverse proxying
+- [x] Multi-container Docker Compose orchestration, Redis TLS/ACL multi-tenancy, and Vercel edge routing

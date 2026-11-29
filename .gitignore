@@ -34,3 +34,7 @@ dist-ssr
 
 # Agents
 agents/
+
+# Standalone Redis runtime secrets and TLS certificates
+redis/users.acl
+redis/certs/

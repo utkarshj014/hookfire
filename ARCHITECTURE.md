@@ -311,7 +311,7 @@ hookfire/
 │       ├── fanout-worker.entry.ts
 │       └── webhook-worker.entry.ts
 └── dashboard/
-    ├── nginx.conf             # Production SPA fallback and API HTTP/1.1 reverse proxy
+    ├── vercel.ts              # Vercel same-origin API rewrites and SPA fallback
     └── src/
         ├── api/               # Axios client (client.ts)
         ├── components/        # Tabs, tables, metric cards, queue panel, modals, demo banner
@@ -402,36 +402,39 @@ hookfire/
 
 Hookfire validates configuration at startup using Zod (`api/src/config/env.ts`) and exits immediately if required variables are missing or malformed:
 
-| Variable          | Scope         | Required | Default       | Role                                                                           |
-| :---------------- | :------------ | :------- | :------------ | :----------------------------------------------------------------------------- |
-| `DATABASE_URL`    | API / Workers | Yes      | —             | PostgreSQL connection string for Prisma and `pg`                               |
-| `REDIS_HOST`      | API / Workers | Yes      | —             | Redis hostname (`localhost` bare-metal, `redis` in Compose)                    |
-| `REDIS_PORT`      | API / Workers | No       | `6379`        | Redis TCP port                                                                 |
-| `REDIS_PASSWORD`  | API / Workers | No       | `""`          | Redis authentication password                                                  |
-| `ENCRYPTION_KEY`  | API / Workers | Yes      | —             | Exact 32-character master key for AES-256-GCM                                  |
-| `WEBHOOK_SECRET`  | API           | Yes      | —             | Fallback HMAC secret for `/webhook-test`                                       |
-| `ALLOWED_ORIGINS` | API           | Yes      | —             | Comma-separated CORS origin whitelist                                          |
-| `APP_URL`         | API           | Yes      | —             | Base URL used for seeded demo receiver endpoints                               |
-| `PORT`            | API           | No       | `3000`        | Express server port                                                            |
-| `NODE_ENV`        | API / Workers | No       | `development` | `development`, `production`, or `test`                                         |
-| `LOG_LEVEL`       | API / Workers | No       | `info`        | Minimum Pino log level (`api/src/lib/logger.ts`)                               |
-| `VITE_API_URL`    | Dashboard     | Dev only | —             | API base URL compiled into the Vite bundle; omitted in production behind Nginx |
+| Variable             | Scope         | Required | Default       | Role                                                                                                |
+| :------------------- | :------------ | :------- | :------------ | :-------------------------------------------------------------------------------------------------- |
+| `DATABASE_URL`       | API / Workers | Yes      | —             | PostgreSQL connection string for Prisma and `pg`                                                    |
+| `REDIS_HOST`         | API / Workers | Yes      | —             | Redis hostname (`localhost` bare-metal, `redis` in Compose)                                         |
+| `REDIS_PORT`         | API / Workers | No       | `6379`        | Redis TCP port                                                                                      |
+| `REDIS_USERNAME`     | API / Workers | No       | —             | Optional Redis ACL username (uses `default` when omitted)                                           |
+| `REDIS_PASSWORD`     | API / Workers | No       | `""`          | Redis authentication password                                                                       |
+| `REDIS_TLS`          | API / Workers | No       | `false`       | Enables TLS (`rediss://`) connections when set to `true`                                            |
+| `REDIS_CA_CERT_PATH` | API / Workers | No       | —             | Optional CA certificate file path for self-signed Redis TLS verification                            |
+| `ENCRYPTION_KEY`     | API / Workers | Yes      | —             | Exact 32-character master key for AES-256-GCM                                                       |
+| `WEBHOOK_SECRET`     | API           | Yes      | —             | Fallback HMAC secret for `/webhook-test`                                                            |
+| `ALLOWED_ORIGINS`    | API           | Yes      | —             | Comma-separated CORS origin whitelist                                                               |
+| `APP_URL`            | API           | Yes      | —             | Base URL used for seeded demo receiver endpoints                                                    |
+| `PORT`               | API           | No       | `3000`        | Express server port                                                                                 |
+| `NODE_ENV`           | API / Workers | No       | `development` | `development`, `production`, or `test`                                                              |
+| `LOG_LEVEL`          | API / Workers | No       | `info`        | Minimum Pino log level (`api/src/lib/logger.ts`)                                                    |
+| `VITE_API_URL`       | Dashboard     | Dev only | —             | API base URL compiled into the Vite bundle; omitted on Vercel when `vercel.ts` rewrites same-origin |
 
-Three Compose definitions organize runtime environments: `docker-compose.dev.yml` (hot-reload containers), `docker-compose.infra.yml` (Redis only for bare-metal runs), and `docker-compose.prod.yml` (multi-stage builds where workers reuse the compiled API image, PostgreSQL and Redis remain internal-only, Redis runs without disk persistence, and Nginx serves the SPA while proxying API paths over HTTP/1.1 keep-alive).
+Four Compose definitions organize runtime environments: `docker-compose.dev.yml` (hot-reload local containers), `docker-compose.infra.yml` (Redis only for bare-metal runs), `docker-compose.redis.yml` (standalone multi-project Redis 8 with AOF persistence, ACLs, and TLS on host port 6379), and `docker-compose.prod.yml` (production PostgreSQL, Express API exposed on host port 80, and workers sharing the compiled API image and connecting to Redis over the `shared-infra` Docker network). In production, the React SPA deploys to Vercel (`dashboard/vercel.ts`) and rewrites API routes to `API_ORIGIN`.
 
 ## 11. Architectural Trade-offs and Evolution
 
 ### Intentional Trade-offs
 
-| Design Choice                            | Engineering Rationale                                                             | Known Trade-off                                                                                              |
-| :--------------------------------------- | :-------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------- |
-| Two-stage queue (`fanout` -> `delivery`) | Isolates ingestion latency and prevents one failing receiver from blocking others | Adds an extra Redis hop and transient queue memory overhead                                                  |
-| BullMQ failed set as DLQ                 | Reuses `job.retry()` and `getFailed()` without maintaining a second DLQ table     | Failed jobs live in Redis memory and are capped at `5,000` entries                                           |
-| Non-transactional DB + Redis ingestion   | Keeps `POST /events` fast without holding database locks across network calls     | If Redis fails immediately after PostgreSQL commits `Event`, the event persists without a queued fan-out job |
-| AES-256-GCM at rest                      | Protects stored signing secrets against raw database leaks                        | Requires per-delivery decryption and careful lifecycle of `ENCRYPTION_KEY`                                   |
-| 24-hour dual-signature rotation          | Lets receivers roll keys cleanly with zero downtime                               | Receivers must parse comma-delimited `v1`/`v0` signatures                                                    |
-| Fail-open Redis rate limiter             | Keeps API traffic flowing during transient Redis outages                          | Rate limits are temporarily unenforced while Redis is unreachable                                            |
-| Ephemeral Redis in production            | Minimal operational footprint on a single-node host                               | In-flight queue jobs and rate-limit windows do not survive a Redis container restart                         |
+| Design Choice                                        | Engineering Rationale                                                                                 | Known Trade-off                                                                                              |
+| :--------------------------------------------------- | :---------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------- |
+| Two-stage queue (`fanout` -> `delivery`)             | Isolates ingestion latency and prevents one failing receiver from blocking others                     | Adds an extra Redis hop and transient queue memory overhead                                                  |
+| BullMQ failed set as DLQ                             | Reuses `job.retry()` and `getFailed()` without maintaining a second DLQ table                         | Failed jobs live in Redis memory and are capped at `5,000` entries                                           |
+| Non-transactional DB + Redis ingestion               | Keeps `POST /events` fast without holding database locks across network calls                         | If Redis fails immediately after PostgreSQL commits `Event`, the event persists without a queued fan-out job |
+| AES-256-GCM at rest                                  | Protects stored signing secrets against raw database leaks                                            | Requires per-delivery decryption and careful lifecycle of `ENCRYPTION_KEY`                                   |
+| 24-hour dual-signature rotation                      | Lets receivers roll keys cleanly with zero downtime                                                   | Receivers must parse comma-delimited `v1`/`v0` signatures                                                    |
+| Fail-open Redis rate limiter                         | Keeps API traffic flowing during transient Redis outages                                              | Rate limits are temporarily unenforced while Redis is unreachable                                            |
+| Standalone shared Redis (`docker-compose.redis.yml`) | Decouples Redis lifecycle so multiple projects share one server with ACLs, `noeviction`, AOF, and TLS | All tenants share one RAM pool and single-threaded CPU loop                                                  |
 
 ### Planned Scalability Adaptations
 
@@ -452,4 +455,4 @@ Three Compose definitions organize runtime environments: `docker-compose.dev.yml
 | Validation & HTTP | Zod, Axios                                     | Zod `^4.4.3`, Axios `^1.18.1`                           |
 | Logging           | Pino, pino-http                                | Pino `^10.3.1`, pino-http `^11.0.0`                     |
 | Frontend          | React, Vite, TypeScript, Axios                 | React `^19.2.7`, Vite `^8.1.0`, TypeScript `~6.0.2`     |
-| Production Proxy  | Nginx                                          | `1.29-alpine`                                           |
+| Frontend Hosting  | Vercel (`dashboard/vercel.ts`)                 | Same-origin `API_ORIGIN` rewrites and SPA fallback      |

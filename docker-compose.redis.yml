@@ -1,0 +1,41 @@
+services:
+  redis:
+    image: redis:8-alpine
+    container_name: hookfire-shared-redis
+    restart: always
+    # Host port 6379 maps strictly to container TLS port 6380; plaintext 6379 stays internal to shared-infra.
+    ports:
+      - "6379:6380"
+    volumes:
+      - redis_data:/data
+      - ./redis/redis.conf:/etc/redis/redis.conf:ro
+      - ./redis/users.acl:/etc/redis/users.acl:ro
+      - ./redis/certs:/etc/redis/certs:ro
+    command: ["redis-server", "/etc/redis/redis.conf"]
+    networks:
+      - shared-infra
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "2"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "redis-cli",
+          "--no-auth-warning",
+          "-a",
+          "${REDIS_PASSWORD}",
+          "ping",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  redis_data:
+
+networks:
+  shared-infra:
+    name: shared-infra

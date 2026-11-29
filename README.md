@@ -20,12 +20,12 @@ Handling webhook dispatches inline inside HTTP request handlers slows down clien
 - **Idempotency**: Database-backed delivery deduplication on the built-in test receiver using `X-Hookfire-Delivery-Id`.
 - **Rate Limiting**: Four-tier Redis sliding-window rate limiters with fail-open fallback.
 - **Interactive Dashboard and Demo Mode**: React dashboard for live metrics, queue observability, delivery inspection, endpoint management, and a built-in demo runner.
-- **Containerized Stack**: Separate development and production Docker Compose setups with Nginx reverse proxying in production.
+- **Lean Production Split**: React SPA deployed on Vercel with same-origin API routing, paired with Dockerized API, workers, PostgreSQL, and a standalone TLS-enabled shared Redis server on EC2.
 
 ## Documentation
 
 - [ARCHITECTURE.md](ARCHITECTURE.md): System design, data model, queue mechanics, security protocols, API reference, and architectural trade-offs.
-- [DEPLOYMENT.md](DEPLOYMENT.md): Production deployment guide using Docker Compose, Nginx, PostgreSQL migrations, and AWS EC2.
+- [DEPLOYMENT.md](DEPLOYMENT.md): Production deployment guide for Vercel (dashboard), AWS EC2 (API, workers, PostgreSQL), and standalone TLS Redis.
 - [PROJECT_CHECKLIST.md](PROJECT_CHECKLIST.md): Verification checklist of implemented features and backend concepts.
 
 ## Quick Start (Development)
@@ -108,14 +108,14 @@ Once running, the React dashboard is available at `http://localhost:5173` and th
 
 ## Service Ports
 
-| Service         | Development Port | Production Port   | Access Scope                     |
-| :-------------- | :--------------- | :---------------- | :------------------------------- |
-| React Dashboard | `5173:5173`      | `80:80`           | Publicly exposed (Nginx in prod) |
-| Express API     | `3000:3000`      | Internal (`3000`) | Proxied via Nginx in prod        |
-| Fan-Out Worker  | None             | Internal          | Background worker (no HTTP port) |
-| Webhook Worker  | None             | Internal          | Background worker (no HTTP port) |
-| PostgreSQL      | `5432:5432`      | Internal (`5432`) | Docker internal network          |
-| Redis           | `6379:6379`      | Internal (`6379`) | Docker internal network          |
+| Service         | Development Port | Production Port   | Access Scope                                                        |
+| :-------------- | :--------------- | :---------------- | :------------------------------------------------------------------ |
+| React Dashboard | `5173:5173`      | Vercel (`HTTPS`)  | Hosted on Vercel; proxies API paths via `vercel.ts`                 |
+| Express API     | `3000:3000`      | `80:3000` (EC2)   | Publicly reachable on EC2 port 80                                   |
+| Fan-Out Worker  | None             | None              | Background worker (internal + `shared-infra`)                       |
+| Webhook Worker  | None             | None              | Background worker (internal + `shared-infra`)                       |
+| PostgreSQL      | `5432:5432`      | Internal (`5432`) | Hookfire internal Docker network                                    |
+| Redis           | `6379:6379`      | `6379:6380` (TLS) | Plain `6379` on `shared-infra`; TLS `6380` published on host `6379` |
 
 ## Dashboard Showcase
 

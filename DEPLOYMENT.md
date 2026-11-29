@@ -1,37 +1,60 @@
 # Hookfire Deployment Guide
 
-This guide covers deploying and operating Hookfire in production on an Ubuntu Linux host (such as an AWS EC2 instance) using Docker Compose and Nginx.
+This guide covers deploying Hookfire in production using Vercel for the React dashboard and an Ubuntu AWS EC2 host running two Docker Compose stacks: a standalone TLS-enabled Redis service (`docker-compose.redis.yml`) and the Hookfire backend (`docker-compose.prod.yml`).
 
-## 1. Infrastructure and Security Group
+## 1. Production Architecture
 
-For an AWS EC2 deployment (for example, Ubuntu on a `t3.micro` instance):
+```text
+Browser
+   │
+   ▼ HTTPS
+Vercel (React SPA + dashboard/vercel.ts rewrites)
+   │
+   ▼ HTTP ($API_ORIGIN)
+AWS EC2 Host
+   ├── api (Host Port 80 -> Container Port 3000)
+   │      ├── postgres (Internal Hookfire network)
+   │      └── shared-infra network (redis:6379 plaintext inside host)
+   ├── fanout-worker (Internal + shared-infra)
+   ├── webhook-worker (Internal + shared-infra)
+   └── hookfire-shared-redis (docker-compose.redis.yml)
+          ├── Internal shared-infra: port 6379
+          └── Host Port 6379 -> Container TLS Port 6380 (rediss:// for external apps)
+```
 
-1. Provision an Ubuntu EC2 instance with an SSH key pair and billing alerts enabled.
+## 2. AWS EC2 and Security Group Setup
+
+1. Launch an Ubuntu EC2 instance (such as `t3.micro`) with an SSH key pair.
 2. Configure inbound Security Group rules:
 
-| Port  | Protocol | Source        | Purpose                                |
-| :---- | :------- | :------------ | :------------------------------------- |
-| `22`  | TCP      | Admin IP only | SSH access                             |
-| `80`  | TCP      | `0.0.0.0/0`   | Public HTTP traffic to Nginx           |
-| `443` | TCP      | `0.0.0.0/0`   | Optional, required when enabling HTTPS |
+| Port   | Protocol | Source                                                     | Purpose                                                                |
+| :----- | :------- | :--------------------------------------------------------- | :--------------------------------------------------------------------- |
+| `22`   | TCP      | Admin IP only                                              | SSH administration                                                     |
+| `80`   | TCP      | `0.0.0.0/0`                                                | Express API traffic (proxied from Vercel and external webhook senders) |
+| `6379` | TCP      | Trusted client IPs (or `0.0.0.0/0` with TLS + strong ACLs) | External TLS Redis (`rediss://`) connections                           |
 
-Leave `5432` (PostgreSQL), `6379` (Redis), and `3000` (Express API) closed to the public internet. In `docker-compose.prod.yml`, only the `dashboard` container binds port `80` to the host.
+Leave `5432` (PostgreSQL) closed; PostgreSQL is only attached to Hookfire's internal Docker network. Outbound rules should allow all traffic so `webhook-worker` can POST to target webhook URLs.
 
-Outbound Security Group rules should allow all traffic so `webhook-worker` can dispatch HTTP `POST` requests to external receiver URLs and Docker can pull base images.
+## 3. Host Preparation
 
-## 2. Host Preparation
-
-Connect via SSH, update packages, and install Git, Docker Engine, and the Docker Compose plugin:
+Update packages and install Git, Docker Engine, the Docker Compose plugin, and OpenSSL:
 
 ```bash
 sudo apt update && sudo apt upgrade -y
-sudo reboot
+sudo apt install -y git openssl docker.io docker-compose-v2
+sudo usermod -aG docker ubuntu
 ```
 
-After installing Docker and Compose, add the `ubuntu` user to the `docker` group and reconnect:
+Log out and reconnect via SSH so Docker group membership applies.
+
+On a 1 GB `t3.micro`, add a 2 GB swap file so PostgreSQL, Redis, and Node builds have memory headroom:
 
 ```bash
-sudo usermod -aG docker ubuntu
+sudo fallocate -l 2G /swapfile
+sudo chmod 600 /swapfile
+sudo mkswap /swapfile
+sudo swapon /swapfile
+echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
 ```
 
 Clone the repository:
@@ -41,133 +64,127 @@ git clone <repository-url>
 cd hookfire
 ```
 
-## 3. Environment Configuration
+## 4. Configure Standalone Redis with Free TLS
 
-Create a root `.env` file in the repository root (never commit `.env` to version control). `docker-compose.prod.yml` reads these variables:
-
-### Infrastructure
-
-- `POSTGRES_USER`: PostgreSQL username
-- `POSTGRES_PASSWORD`: PostgreSQL password
-- `POSTGRES_DB`: Database name (defaults to `hookfire`)
-- `REDIS_PASSWORD`: Redis authentication password
-
-### Backend Services (`api`, `fanout-worker`, `webhook-worker`)
-
-- `ENCRYPTION_KEY`: Exactly 32 characters for AES-256-GCM secret encryption
-- `WEBHOOK_SECRET`: Fallback HMAC signing secret for `/webhook-test`
-- `APP_URL`: Base URL for internal demo receiver endpoints (set to `http://api:3000` inside Docker Compose)
-- `ALLOWED_ORIGINS`: Comma-separated allowed CORS origins (include the production origin, such as `http://<ec2-public-ip>` or `https://your-domain.com`, because browsers send an `Origin` header on same-origin `POST`/`PATCH`/`DELETE` requests)
-
-`docker-compose.prod.yml` automatically constructs `DATABASE_URL` from `POSTGRES_USER`, `POSTGRES_PASSWORD`, and `POSTGRES_DB`, sets `REDIS_HOST=redis`, `REDIS_PORT=6379`, `PORT=3000`, and `NODE_ENV=production`.
-
-### Frontend (`dashboard`)
-
-`dashboard/Dockerfile.prod` compiles the Vite React bundle into static assets during `docker compose build`. Because `dashboard/src/api/client.ts` sets `baseURL: import.meta.env.VITE_API_URL`, leaving `VITE_API_URL` unset at build time causes the dashboard to issue relative requests (such as `/metrics` and `/deliveries`) to Nginx on port `80`, which proxies them to the `api` container.
-
-## 4. Production Topology and Networking
-
-`docker-compose.prod.yml` runs six containers on an isolated Docker bridge network:
-
-```text
-Internet
-   │
-   ▼
-dashboard (Nginx on host port 80)
-   ├── Static React SPA (try_files $uri $uri/ /index.html)
-   └── Proxied API paths -> http://api:3000 (HTTP/1.1 keep-alive)
-                              │
-                    ┌─────────┴─────────┐
-                    ▼                   ▼
-                postgres              redis
-           (postgres:16-alpine)   (redis:8-alpine)
-                                        │
-                            ┌───────────┴───────────┐
-                            ▼                       ▼
-                      fanout-worker           webhook-worker
-```
-
-### Nginx Reverse Proxy (`dashboard/nginx.conf`)
-
-- Serves the built React application from `/usr/share/nginx/html` with SPA history fallback.
-- Proxies `^/(events|deliveries|metrics|dlq|endpoints|demo|webhook-test)` to `http://api:3000` with `proxy_http_version 1.1` (enabling persistent upstream connections) and forwarding headers (`Host`, `X-Real-IP`, `X-Forwarded-For`, `X-Forwarded-Proto`).
-
-### Container Images
-
-- `api/Dockerfile.prod`: Multi-stage `node:20-alpine` build that installs dependencies, generates the Prisma client, compiles TypeScript (`npm run build`), prunes dev dependencies, and runs `node dist/index.js`.
-- `fanout-worker` and `webhook-worker`: Reuse the `hookfire-api-prodimage` image with command overrides (`npm run start:fanout-worker` and `npm run start:webhook-worker`).
-- `dashboard/Dockerfile.prod`: Multi-stage build compiling Vite assets with `node:20-alpine` and serving them via `nginx:1.29-alpine`.
-
-## 5. Database and Redis Behavior
-
-- **PostgreSQL**: Uses the named Docker volume `postgres_data_prod` mounted at `/var/lib/postgresql/data`. Apply schema migrations with `prisma migrate deploy` rather than `prisma db push` in production.
-- **Redis**: Configured with `--save "" --appendonly no` so queue state stays in memory without disk persistence, keeping container footprint small for single-node deployments.
-
-## 6. Deployment and Upgrade Flow
-
-1. Pull the latest code and stop existing containers if upgrading:
+1. Generate the free self-signed CA and Redis server certificate (pass your EC2 public IP or domain so it is included in the certificate SANs):
 
    ```bash
-   git pull
-   docker compose -f docker-compose.prod.yml down
+   chmod +x redis/gen-certs.sh
+   ./redis/gen-certs.sh <EC2_PUBLIC_IP_OR_DOMAIN>
    ```
 
-2. Build production images:
+   This writes `ca.crt`, `ca.key`, `redis.crt`, and `redis.key` into `redis/certs/` (gitignored).
+
+2. Create the Redis ACL file from the template and replace placeholder passwords:
+
+   ```bash
+   cp redis/users.acl.example redis/users.acl
+   nano redis/users.acl
+   ```
+
+   Keep `+info` on application users (`+@all -@dangerous +info`) because BullMQ executes `INFO` at startup to verify Redis version compatibility.
+
+3. Note on TLS ports in `redis/redis.conf` and `docker-compose.redis.yml`:
+   - Container port `6379` is not published to the EC2 host; only Hookfire containers on the local `shared-infra` Docker network reach it.
+   - Host port `6379` maps to container TLS port `6380` (`tls-auth-clients no`), forcing all external connections onto encrypted TLS (`rediss://`) while authenticating via Redis ACLs.
+
+## 5. Configure Root Environment (`.env`)
+
+Create `.env` in the repository root (never commit `.env`):
+
+```bash
+cp .env.example .env
+nano .env
+```
+
+Set production values:
+
+- `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`: PostgreSQL credentials and database name (`hookfire`).
+- `REDIS_HOST=redis`, `REDIS_PORT=6379`, `REDIS_USERNAME=` (blank for `default`), `REDIS_TLS=false`: Connects Hookfire internally to the standalone Redis container over `shared-infra`.
+- `REDIS_PASSWORD`: Must match the `default` user password in `redis/users.acl`.
+- `ENCRYPTION_KEY`: Exactly 32 characters for AES-256-GCM secret encryption.
+- `WEBHOOK_SECRET`: Fallback HMAC secret for `/webhook-test`.
+- `ALLOWED_ORIGINS`: Set to your Vercel deployment origin (for example, `https://hookfire.vercel.app`) because browsers send `Origin` on same-origin `POST`/`PATCH`/`DELETE` calls.
+- `APP_URL=http://api:3000`: Keeps internal demo webhook dispatches inside the Docker network.
+
+`docker-compose.prod.yml` constructs `DATABASE_URL` from the `POSTGRES_*` variables automatically.
+
+## 6. Start EC2 Services
+
+1. Start the standalone Redis stack first (this creates the `shared-infra` network):
+
+   ```bash
+   docker compose -f docker-compose.redis.yml up -d
+   ```
+
+2. Build Hookfire backend images and start PostgreSQL:
 
    ```bash
    docker compose -f docker-compose.prod.yml build --no-cache
+   docker compose -f docker-compose.prod.yml up -d postgres
    ```
 
-3. Start PostgreSQL and Redis first so migrations can run against healthy infrastructure:
-
-   ```bash
-   docker compose -f docker-compose.prod.yml up -d postgres redis
-   ```
-
-4. Apply pending Prisma migrations:
+3. Apply Prisma database migrations (never use `db push` in production):
 
    ```bash
    docker compose -f docker-compose.prod.yml run --rm api npx prisma migrate deploy
    ```
 
-5. Start the remaining application and worker services:
+4. Start the API and both background workers:
 
    ```bash
    docker compose -f docker-compose.prod.yml up -d
    ```
 
-## 7. Verification and Operations
+## 7. Deploy the Frontend on Vercel
 
-### Status and Resource Checks
+1. Import the repository in Vercel and set the **Root Directory** to `dashboard`.
+2. Leave `VITE_API_URL` unset so `dashboard/src/api/client.ts` issues relative same-origin requests.
+3. Add a Vercel Environment Variable named `API_ORIGIN` pointing to `http://<EC2_PUBLIC_IP>` (no trailing slash).
+4. `dashboard/vercel.ts` reads `API_ORIGIN` at build time and configures Vercel `rewrites` to proxy `/events`, `/deliveries`, `/metrics`, `/dlq`, `/endpoints`, `/demo`, and `/webhook-test` to `$API_ORIGIN`, serve static Vite assets automatically, and fall back to `/index.html`.
+5. Deploy, then add the resulting `https://<project>.vercel.app` URL to `ALLOWED_ORIGINS` in the EC2 `.env` and restart the API container (`docker compose -f docker-compose.prod.yml up -d api`).
+
+## 8. Connecting External Projects to Shared Redis
+
+1. Add a dedicated ACL user and key prefix in `redis/users.acl` (for example, `user projectb on >STRONG_PW ~projectb:* +@all -@dangerous +info`) and reload ACLs as `admin`:
+
+   ```bash
+   docker compose -f docker-compose.redis.yml exec redis redis-cli --user admin --no-auth-warning -a "<ADMIN_PW>" ACL LOAD
+   ```
+
+2. Copy `redis/certs/ca.crt` to the external project (or pass it via an environment variable) and connect over TLS to port `6379` on a separate logical database (such as `/1`):
+
+   ```text
+   rediss://projectb:STRONG_PW@<EC2_PUBLIC_IP_OR_DOMAIN>:6379/1
+   ```
+
+   For example, with Node.js `ioredis`, pass `tls: { ca: fs.readFileSync("ca.crt") }` or use `REDIS_TLS=true` and `REDIS_CA_CERT_PATH` if running another Hookfire-style service.
+
+## 9. Verification and Upgrades
+
+Check running containers, logs, API health, and TLS Redis connectivity:
 
 ```bash
+docker compose -f docker-compose.redis.yml ps
 docker compose -f docker-compose.prod.yml ps
 docker compose -f docker-compose.prod.yml logs -f
-docker stats
+curl -s http://localhost/health
+openssl s_client -connect localhost:6379 -CAfile redis/certs/ca.crt </dev/null
+docker compose -f docker-compose.redis.yml exec redis redis-cli --tls --cacert /etc/redis/certs/ca.crt -p 6380 --no-auth-warning -a "<HOOKFIRE_PW>" ping
 ```
 
-### Health Checks
-
-`docker-compose.prod.yml` defines health checks for:
-
-- `postgres`: `pg_isready` every 10s
-- `redis`: `redis-cli ping` every 10s
-- `api`: `wget --spider http://localhost:3000/health` every 15s (verifies Express, PostgreSQL, and Redis)
-- `dashboard`: `wget --spider http://127.0.0.1` every 15s
-
-Note that `/health` is used inside the Docker network and is not matched by the `nginx.conf` API proxy regex. You can verify API health directly from the host via Docker:
+To deploy backend updates:
 
 ```bash
-docker compose -f docker-compose.prod.yml exec api wget -qO- http://localhost:3000/health
+git pull
+docker compose -f docker-compose.prod.yml down
+docker compose -f docker-compose.prod.yml build --no-cache
+docker compose -f docker-compose.prod.yml up -d postgres
+docker compose -f docker-compose.prod.yml run --rm api npx prisma migrate deploy
+docker compose -f docker-compose.prod.yml up -d
 ```
 
-### Logging
+## 10. Logging and Future Hardening
 
-The API and workers write structured JSON logs via Pino to `stdout` and `stderr`. Every service in `docker-compose.prod.yml` uses Docker's `json-file` log driver with `max-size: "10m"` and `max-file: "2"` to bound disk usage.
-
-## 8. Future Production Hardening
-
-- Terminate TLS/HTTPS on port `443` with a custom domain and Let's Encrypt certificates.
-- Add automated `pg_dump` backups for `postgres_data_prod` to off-host storage.
-- Enable Redis persistence (`appendonly yes`) if in-flight queue jobs must survive broker restarts.
-- Add CI/CD workflows and external alerting/metrics collection (Prometheus, Grafana, or CloudWatch).
+- The API and workers emit structured JSON logs via Pino to stdout/stderr, capped by Docker's `json-file` driver (`max-size: 10m`, `max-file: 2`).
+- Future improvements: attach a custom domain to EC2 with HTTPS termination in front of port `80` (for direct cross-origin API calls without Vercel routing), automate `pg_dump` backups to S3, and configure CI/CD deployments.
