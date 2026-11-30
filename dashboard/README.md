@@ -2,7 +2,7 @@
 
 React 19 + TypeScript + Vite single-page application for monitoring Hookfire deliveries, BullMQ queue counts, Dead Letter Queue retries, endpoint registrations, and live demo scenarios.
 
-For full architecture and deployment setup, see [README.md](../README.md), [ARCHITECTURE.md](../ARCHITECTURE.md), and [DEPLOYMENT.md](../DEPLOYMENT.md).
+For full architecture, deployment procedures, and engineering checklists, see [README.md](../README.md), [ARCHITECTURE.md](../ARCHITECTURE.md), [DEPLOYMENT.md](../DEPLOYMENT.md), and [PROJECT_CHECKLIST.md](../PROJECT_CHECKLIST.md).
 
 ## Scripts
 

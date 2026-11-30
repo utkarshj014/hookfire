@@ -17,6 +17,7 @@ Verification checklist of implemented capabilities and engineering concepts in t
 - [x] Request payload validation with Zod (`CreateEventSchema`, `CreateWebhookEndpointSchema`, `UpdateWebhookEndpointSchema`, `RotateSecretSchema`)
 - [x] Body size limits (`50kb` JSON globally, `256kb` raw JSON buffer on `/webhook-test`)
 - [x] Strict `ALLOWED_ORIGINS` array membership CORS validation
+- [x] Single-hop proxy trust configuration (`app.set("trust proxy", 1)`) for reliable client IP resolution
 
 ## Database and Persistence (PostgreSQL + Prisma 7)
 
@@ -26,7 +27,7 @@ Verification checklist of implemented capabilities and engineering concepts in t
 - [x] Database indexes (`Event(eventType, createdAt)`, `Delivery(status)`, `Delivery(eventId, endpointId)`, `DeliveryAttempt(deliveryId)`)
 - [x] Unique constraints (`WebhookEndpoint.url`, `EndpointSubscription(endpointId, eventType)`, `ProcessedWebhook.deliveryId`)
 - [x] Paginated delivery queries with status filtering
-- [x] Prisma transactions for synchronized `Delivery` + `DeliveryAttempt` state updates and endpoint creation/updates
+- [x] Array-batched Prisma transactions (`prisma.$transaction([ ... ])`) for synchronized `Delivery` + `DeliveryAttempt` state updates and endpoint creation/updates
 - [x] Versioned SQL migrations deployed via `prisma migrate deploy`
 
 ## Queues, Workers, and Delivery Reliability
@@ -38,12 +39,13 @@ Verification checklist of implemented capabilities and engineering concepts in t
 - [x] Concurrent webhook delivery worker (`concurrency: 10`) with 10-second HTTP dispatch timeout
 - [x] Exponential backoff retries (3 attempts; 1,000 ms base in standard mode, 4,000 ms base in demo mode)
 - [x] Permanent failure classification via `UnrecoverableError` and exhausted retry handling
-- [x] Dead-letter queue inspection (`GET /dlq`) and manual job retry (`POST /dlq/:jobId/retry`)
+- [x] Dead-letter queue inspection (`GET /dlq`) and manual job retry (`POST /dlq/:jobId/retry`) with synchronized `Delivery.status = "PENDING"` database transitions
 - [x] Delivery-level idempotency in `/webhook-test` via `ProcessedWebhook` unique constraint (`P2002` handling)
 
 ## Security and Cryptography
 
 - [x] AES-256-GCM encryption at rest for endpoint signing secrets (12-byte random IV + auth tag)
+- [x] Safe API response projections omitting encrypted signing secrets, IVs, and auth tags from endpoint and delivery payloads
 - [x] HMAC-SHA256 payload signing (`timestamp.rawBody`)
 - [x] Outbound delivery headers (`X-Hookfire-Signature`, `X-Hookfire-Timestamp`, `X-Hookfire-Delivery-Id`)
 - [x] Replay attack protection enforcing a 300-second timestamp window in `/webhook-test`
@@ -63,7 +65,7 @@ Verification checklist of implemented capabilities and engineering concepts in t
 
 - [x] Health check endpoint (`GET /health`) verifying PostgreSQL and Redis
 - [x] Structured logging with Pino and `pino-http`
-- [x] Redis sorted-set sliding-window rate limiter with four tiers (`ingestionLimiter`, `readLimiter`, `writeLimiter`, `strictOperationLimiter`) and fail-open behavior
+- [x] Distributed sliding-window rate limiter in Redis with collision-free members (`${now}:${uuid}`), exact quota evaluation, non-blocking cleanup, and fail-open availability
 
 ## Containerization and Deployment
 

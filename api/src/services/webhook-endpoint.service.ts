@@ -4,7 +4,12 @@ import crypto from "crypto";
 
 export async function getAllEndpoints() {
   return prisma.webhookEndpoint.findMany({
-    include: {
+    select: {
+      id: true,
+      url: true,
+      isActive: true,
+      rotatedAt: true,
+      createdAt: true,
       subscriptions: true,
       _count: {
         select: {
@@ -91,7 +96,10 @@ export async function createWebhookEndpoint(
 
     // Return the endpoint along with the raw secret so the user can copy it once on creation
     return {
-      ...endpoint,
+      id: endpoint.id,
+      url: endpoint.url,
+      isActive: endpoint.isActive,
+      createdAt: endpoint.createdAt,
       rawSecret: actualSecret,
       subscriptions: subscriptions.map((eventType) => ({ eventType })),
     };
@@ -153,7 +161,12 @@ export async function updateWebhookEndpoint(
 
     return tx.webhookEndpoint.findUnique({
       where: { id },
-      include: {
+      select: {
+        id: true,
+        url: true,
+        isActive: true,
+        rotatedAt: true,
+        createdAt: true,
         subscriptions: true,
       },
     });
@@ -188,7 +201,11 @@ export async function rotateEndpointSecret(
   });
 
   return {
-    ...updatedEndpoint,
+    id: updatedEndpoint.id,
+    url: updatedEndpoint.url,
+    isActive: updatedEndpoint.isActive,
+    rotatedAt: updatedEndpoint.rotatedAt,
+    createdAt: updatedEndpoint.createdAt,
     rawSecret: actualSecret,
   };
 }

@@ -16,9 +16,9 @@ Handling webhook dispatches inline inside HTTP request handlers slows down clien
 
 - **Two-Stage Fan-Out**: Decouples API ingestion from subscription resolution and per-endpoint delivery execution.
 - **Retry and Dead-Letter Queue**: At-least-once delivery with exponential backoff, per-attempt tracking, and manual DLQ retries from the dashboard or API.
-- **Cryptographic Security**: AES-256-GCM encryption at rest for signing secrets, HMAC-SHA256 timestamped signatures, replay window validation, and a 24-hour dual-signature secret rotation grace period.
+- **Cryptographic Security**: AES-256-GCM encryption at rest for signing secrets (with encrypted material excluded from API responses), HMAC-SHA256 timestamped signatures, replay window validation, and a 24-hour dual-signature secret rotation grace period.
 - **Idempotency**: Database-backed delivery deduplication on the built-in test receiver using `X-Hookfire-Delivery-Id`.
-- **Rate Limiting**: Four-tier Redis sliding-window rate limiters with fail-open fallback.
+- **Rate Limiting**: Four-tier Redis sliding-window rate limiters with trusted proxy IP resolution (`trust proxy: 1`) and fail-open fallback.
 - **Interactive Dashboard and Demo Mode**: React dashboard for live metrics, queue observability, delivery inspection, endpoint management, and a built-in demo runner.
 - **Lean Production Split**: React SPA deployed on Vercel with same-origin API routing, paired with Dockerized API, workers, PostgreSQL, and a standalone TLS-enabled shared Redis server on EC2.
 
@@ -27,6 +27,7 @@ Handling webhook dispatches inline inside HTTP request handlers slows down clien
 - [ARCHITECTURE.md](ARCHITECTURE.md): System design, data model, queue mechanics, security protocols, API reference, and architectural trade-offs.
 - [DEPLOYMENT.md](DEPLOYMENT.md): Production deployment guide for Vercel (dashboard), AWS EC2 (API, workers, PostgreSQL), and standalone TLS Redis.
 - [PROJECT_CHECKLIST.md](PROJECT_CHECKLIST.md): Verification checklist of implemented features and backend concepts.
+- [dashboard/README.md](dashboard/README.md): Frontend single-page application setup, scripts, and environment routing.
 
 ## Quick Start (Development)
 

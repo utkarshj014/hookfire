@@ -192,7 +192,7 @@ Inside `api/src/processors/fanout.processor.ts`, matched endpoints run in parall
 Both queues reuse domain primary keys as BullMQ job identifiers (`jobId: eventId` for fan-out, `jobId: deliveryId` for delivery):
 
 - **Queue-level deduplication**: Re-running a fan-out job uses `getOrCreateDelivery` alongside `jobId = deliveryId`, preventing duplicate queued jobs for the same delivery.
-- **Direct DLQ addressing**: When a delivery fails permanently, the dashboard's retry button sends the `Delivery.id` straight to `POST /dlq/:jobId/retry`, which looks up and replays the exact BullMQ job without maintaining a separate job-ID mapping table.
+- **Direct DLQ addressing**: When a delivery fails permanently, the dashboard's retry button sends the `Delivery.id` straight to `POST /dlq/:jobId/retry`, which updates the database `Delivery` status back to `PENDING` and replays the failed BullMQ job without maintaining a separate job-ID mapping table. When the worker picks up the job and begins the new attempt, `createDeliveryAttempt` confirms `Delivery.status` is `PENDING` throughout execution.
 
 ### Transient vs. Unrecoverable Failures
 
@@ -236,7 +236,7 @@ Request
 
 - **Raw body isolation**: Webhook signature verification requires exact wire bytes because JSON parsing and re-stringifying can alter whitespace or key order. Mounting `express.raw` exclusively on `/webhook-test` (with a 256kb ceiling) keeps cryptographic verification exact while enforcing a tighter 50kb JSON limit across control-plane routes.
 - **Exact-match CORS validation**: `ALLOWED_ORIGINS` is parsed once at startup into a string array. Origin checks use strict `includes(origin)` membership rather than regular expressions or substring checks, avoiding domain-suffix spoofing while allowing server-to-server calls without an `Origin` header.
-- **Distributed sliding-window rate limiting**: `api/src/middlewares/rate-limit.middleware.ts` avoids fixed-window boundary spikes by storing request timestamps in Redis sorted sets per client IP (reading the first address in `X-Forwarded-For`). Each request runs an atomic `MULTI` transaction (`ZREMRANGEBYSCORE`, `ZCARD`, `ZADD`, `EXPIRE`) and emits standard `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` headers.
+- **Distributed sliding-window rate limiting**: `api/src/middlewares/rate-limit.middleware.ts` avoids fixed-window boundary spikes by tracking client requests via trusted proxy IP (`req.ip` with `trust proxy: 1`) or direct socket address in a Redis sorted set. Each request generates a unique member `${now}:${uuid}` scored by `now` inside an atomic `MULTI` transaction (`ZREMRANGEBYSCORE`, `ZADD`, `ZCARD`, `EXPIRE`) to prevent same-millisecond collisions and boundary bursts, emitting standard `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` headers. If an incoming request exceeds the quota (`requestCount > max`), the middleware returns HTTP 429 and prunes the speculative member asynchronously (`redis.zrem`) so rejected attempts do not consume future quota.
 - **Fail-open availability**: If Redis is unreachable, the rate limiter logs the error and calls `next()`, choosing temporary loss of throttling over taking down the entire API.
 
 | Tier                     | Window Limit  | Protected Operations                                         |
@@ -254,7 +254,7 @@ Hookfire enforces security across three boundaries: storage, transport, and cons
 
 ### Secret Encryption at Rest (AES-256-GCM)
 
-Storing plaintext signing secrets in PostgreSQL turns any SQL dump or read-replica leak into a key compromise. `api/src/utils/crypto.ts` encrypts secrets before persistence using AES-256-GCM with a 32-byte `ENCRYPTION_KEY` and a fresh random 12-byte IV per secret. The ciphertext, IV, and GCM authentication tag are stored as hex strings; plaintext secrets exist only briefly at creation/rotation (`rawSecret` returned once) and in memory during worker signing or test verification.
+Storing plaintext signing secrets in PostgreSQL turns any SQL dump or read-replica leak into a key compromise. `api/src/utils/crypto.ts` encrypts secrets before persistence using AES-256-GCM with a 32-byte `ENCRYPTION_KEY` and a fresh random 12-byte IV per secret. The ciphertext, IV, and GCM authentication tag are stored as hex strings; plaintext secrets exist only briefly at creation/rotation (`rawSecret` returned once) and in memory during worker signing or test verification. API responses for endpoints (`GET /endpoints`, `POST /endpoints`, `PATCH /endpoints/:id`, `POST /endpoints/:id/rotate-secret`) and delivery details (`GET /deliveries/:id`) omit encrypted signing keys, IVs, and authentication tags from outgoing payloads.
 
 ### Request Signing, Replay Defense, and Secret Rotation
 
@@ -331,29 +331,29 @@ hookfire/
 
 ## 9. API Contract
 
-| Method   | Path                           | Rate Limiter             | Purpose                                                                                                 |
-| :------- | :----------------------------- | :----------------------- | :------------------------------------------------------------------------------------------------------ |
-| `GET`    | `/`                            | None                     | Basic liveness banner                                                                                   |
-| `GET`    | `/health`                      | None                     | Verifies PostgreSQL (`SELECT 1`) and Redis (`PING`) (`200` / `503`)                                     |
-| `POST`   | `/events`                      | `strictOperationLimiter` | Validate `{ eventType, payload }`, persist `Event`, queue fan-out (`201`)                               |
-| `GET`    | `/events`                      | `readLimiter`            | List all events                                                                                         |
-| `GET`    | `/events/:id`                  | `readLimiter`            | Fetch single event (`404` if missing)                                                                   |
-| `GET`    | `/events/:id/deliveries`       | `readLimiter`            | Fetch deliveries associated with an event                                                               |
-| `GET`    | `/deliveries`                  | `readLimiter`            | Paginated deliveries (`page`, `limit` up to 100, optional `status` filter)                              |
-| `GET`    | `/deliveries/:id`              | `readLimiter`            | Fetch delivery with `event`, `endpoint`, and ordered `attempts`                                         |
-| `GET`    | `/metrics`                     | `readLimiter`            | Aggregate totals and `successRate` percentage                                                           |
-| `GET`    | `/metrics/queues`              | `readLimiter`            | Live BullMQ `webhook-delivery` counts (`waiting`, `active`, `completed`, `failed`, `delayed`)           |
-| `GET`    | `/dlq`                         | `readLimiter`            | List up to 100 failed jobs in `webhook-delivery`                                                        |
-| `POST`   | `/dlq/:jobId/retry`            | `strictOperationLimiter` | Replay a failed BullMQ job (`jobId` equals `deliveryId`)                                                |
-| `GET`    | `/endpoints`                   | `readLimiter`            | List endpoints with subscriptions and delivery counts                                                   |
-| `POST`   | `/endpoints`                   | `writeLimiter`           | Register endpoint (`url`, optional `secret` >= 8 chars, `subscriptions` >= 1); returns `rawSecret` once |
-| `PATCH`  | `/endpoints/:id`               | `writeLimiter`           | Update `url`, `isActive`, or replace `subscriptions` transactionally                                    |
-| `DELETE` | `/endpoints/:id`               | `writeLimiter`           | Delete endpoint (`400` if delivery history exists)                                                      |
-| `POST`   | `/endpoints/:id/rotate-secret` | `writeLimiter`           | Rotate signing secret (optional `secret` >= 8 chars), start 24h overlap, return `rawSecret`             |
-| `POST`   | `/demo/start`                  | `strictOperationLimiter` | Reset state, seed demo endpoints, launch 90s demo run                                                   |
-| `GET`    | `/demo/status`                 | `readLimiter`            | Return current demo lock status and timestamps                                                          |
-| `POST`   | `/demo/visitor`                | `writeLimiter`           | Increment Redis visitor counter and return `Visitor #<n>`                                               |
-| `POST`   | `/webhook-test`                | `ingestionLimiter`       | Built-in HMAC-verified, idempotent receiver endpoint                                                    |
+| Method   | Path                           | Rate Limiter             | Purpose                                                                                                    |
+| :------- | :----------------------------- | :----------------------- | :--------------------------------------------------------------------------------------------------------- |
+| `GET`    | `/`                            | None                     | Basic liveness banner                                                                                      |
+| `GET`    | `/health`                      | None                     | Verifies PostgreSQL (`SELECT 1`) and Redis (`PING`) (`200` / `503`)                                        |
+| `POST`   | `/events`                      | `strictOperationLimiter` | Validate `{ eventType, payload }`, persist `Event`, queue fan-out (`201`)                                  |
+| `GET`    | `/events`                      | `readLimiter`            | List all events                                                                                            |
+| `GET`    | `/events/:id`                  | `readLimiter`            | Fetch single event (`404` if missing)                                                                      |
+| `GET`    | `/events/:id/deliveries`       | `readLimiter`            | Fetch deliveries associated with an event                                                                  |
+| `GET`    | `/deliveries`                  | `readLimiter`            | Paginated deliveries (`page`, `limit` up to 100, optional `status` filter)                                 |
+| `GET`    | `/deliveries/:id`              | `readLimiter`            | Fetch delivery with `event`, sanitized `endpoint`, and ordered `attempts`                                  |
+| `GET`    | `/metrics`                     | `readLimiter`            | Aggregate totals and `successRate` percentage                                                              |
+| `GET`    | `/metrics/queues`              | `readLimiter`            | Live BullMQ `webhook-delivery` counts (`waiting`, `active`, `completed`, `failed`, `delayed`)              |
+| `GET`    | `/dlq`                         | `readLimiter`            | List up to 100 failed jobs in `webhook-delivery`                                                           |
+| `POST`   | `/dlq/:jobId/retry`            | `strictOperationLimiter` | Replay a failed BullMQ job (`jobId` equals `deliveryId`); sets `Delivery.status = "PENDING"`               |
+| `GET`    | `/endpoints`                   | `readLimiter`            | List sanitized endpoints with subscriptions and delivery counts                                            |
+| `POST`   | `/endpoints`                   | `writeLimiter`           | Register endpoint (`url`, optional `secret` >= 8 chars, `subscriptions` >= 1); returns `rawSecret` once    |
+| `PATCH`  | `/endpoints/:id`               | `writeLimiter`           | Update `url`, `isActive`, or replace `subscriptions` transactionally (sanitized)                           |
+| `DELETE` | `/endpoints/:id`               | `writeLimiter`           | Delete endpoint (`400` if delivery history exists)                                                         |
+| `POST`   | `/endpoints/:id/rotate-secret` | `writeLimiter`           | Rotate signing secret (optional `secret` >= 8 chars), start 24h overlap, return sanitized with `rawSecret` |
+| `POST`   | `/demo/start`                  | `strictOperationLimiter` | Reset state, seed demo endpoints, launch 90s demo run                                                      |
+| `GET`    | `/demo/status`                 | `readLimiter`            | Return current demo lock status and timestamps                                                             |
+| `POST`   | `/demo/visitor`                | `writeLimiter`           | Increment Redis visitor counter and return `Visitor #<n>`                                                  |
+| `POST`   | `/webhook-test`                | `ingestionLimiter`       | Built-in HMAC-verified, idempotent receiver endpoint                                                       |
 
 ### Contract Examples
 
@@ -379,7 +379,7 @@ hookfire/
 }
 ```
 
-`POST /endpoints` request and `201 Created` response:
+`POST /endpoints` request and `201 Created` response (one-time `rawSecret` returned; encrypted columns omitted):
 
 ```json
 // Request
@@ -402,6 +402,51 @@ hookfire/
     "subscriptions": [
       { "eventType": "payment.succeeded" },
       { "eventType": "payment.failed" }
+    ]
+  }
+}
+```
+
+`GET /deliveries/:id` `200 OK` response (includes event, sanitized endpoint, and ordered attempts):
+
+```json
+// Response (200)
+{
+  "success": true,
+  "message": "Delivery retrieved successfully",
+  "data": {
+    "id": "cldf88701000308l25knb70p3",
+    "eventId": "cldf88239000108l23knb23p1",
+    "endpointId": "cldf88547000208l24knb54p2",
+    "status": "SUCCESS",
+    "attemptCount": 1,
+    "latestError": null,
+    "lastAttemptAt": "2026-07-02T14:00:01.200Z",
+    "createdAt": "2026-07-02T14:00:00.100Z",
+    "updatedAt": "2026-07-02T14:00:01.205Z",
+    "event": {
+      "id": "cldf88239000108l23knb23p1",
+      "eventType": "payment.succeeded",
+      "payload": { "id": "evt_943892", "amount": 2500, "currency": "usd" },
+      "createdAt": "2026-07-02T14:00:00.000Z"
+    },
+    "endpoint": {
+      "id": "cldf88547000208l24knb54p2",
+      "url": "https://api.merchant.com/webhooks/incoming",
+      "isActive": true,
+      "rotatedAt": null,
+      "createdAt": "2026-07-02T14:00:00.000Z"
+    },
+    "attempts": [
+      {
+        "id": "cldf88720000408l26knb72p4",
+        "deliveryId": "cldf88701000308l25knb70p3",
+        "status": "SUCCESS",
+        "attemptNumber": 1,
+        "errorMessage": null,
+        "startedAt": "2026-07-02T14:00:00.200Z",
+        "finishedAt": "2026-07-02T14:00:01.200Z"
+      }
     ]
   }
 }

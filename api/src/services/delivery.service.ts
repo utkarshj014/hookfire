@@ -28,13 +28,21 @@ export async function createDeliveryAttempt(
   deliveryId: string,
   attemptNumber: number,
 ) {
-  return prisma.deliveryAttempt.create({
-    data: {
-      deliveryId,
-      attemptNumber,
-      status: "PENDING",
-    },
-  });
+  const [, attempt] = await prisma.$transaction([
+    prisma.delivery.update({
+      where: { id: deliveryId },
+      data: { status: "PENDING" },
+    }),
+    prisma.deliveryAttempt.create({
+      data: {
+        deliveryId,
+        attemptNumber,
+        status: "PENDING",
+      },
+    }),
+  ]);
+
+  return attempt;
 }
 
 export async function recordAttemptSuccess(
@@ -112,7 +120,15 @@ export async function getDeliveryById(deliveryId: string) {
     where: { id: deliveryId },
     include: {
       event: true,
-      endpoint: true,
+      endpoint: {
+        select: {
+          id: true,
+          url: true,
+          isActive: true,
+          rotatedAt: true,
+          createdAt: true,
+        },
+      },
       attempts: {
         orderBy: {
           attemptNumber: "asc",

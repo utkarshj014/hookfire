@@ -133,7 +133,13 @@ Set production values:
    docker compose -f docker-compose.prod.yml run --rm migrate
    ```
 
-   If reusing an existing `postgres_data_prod` volume initialized with an older password (`P1000` authentication error), keep the original password or reset the volume before migrating (`docker compose -f docker-compose.prod.yml down -v` followed by `up -d postgres`).
+   If connecting fails with `P1000` authentication error because an existing `postgres_data_prod` volume was initialized with an earlier password, update the password inside PostgreSQL non-destructively:
+
+   ```bash
+   docker compose -f docker-compose.prod.yml exec postgres psql -U postgres -c "ALTER USER postgres WITH PASSWORD '<POSTGRES_PASSWORD>';"
+   ```
+
+   Never run `docker compose down -v` on production databases. The `-v` flag is destructive and permanently deletes the persistent `postgres_data_prod` volume and all historical records. Only use `down -v` for an intentional clean reset after taking a verified backup (`docker compose -f docker-compose.prod.yml exec postgres pg_dump -U postgres hookfire > backup.sql`).
 
 4. Start the API and both background workers:
 

@@ -1,5 +1,6 @@
 import type { Request, Response, NextFunction } from "express";
 import { webhookQueue } from "../queues/webhook.queue.js";
+import { prisma } from "../lib/prisma.js";
 
 export async function getDlqHandler(
   req: Request,
@@ -59,6 +60,15 @@ export async function retryDlqHandler(
         message: `Job is currently in state '${state}' and cannot be retried. Only failed jobs can be retried.`,
       });
     }
+
+    // Update delivery status in database to PENDING
+    await prisma.delivery.update({
+      where: { id: jobId as string },
+      data: {
+        status: "PENDING",
+        latestError: null,
+      },
+    });
 
     // Move job to waiting state again
     await job.retry();

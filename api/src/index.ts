@@ -14,6 +14,8 @@ import { errorMiddleware } from "./middlewares/error.middleware.js";
 import { ingestionLimiter } from "./middlewares/rate-limit.middleware.js";
 const app: Application = express();
 
+app.set("trust proxy", 1);
+
 app.use(loggingMiddleware);
 
 const corsOptions: CorsOptions = {
